@@ -25056,189 +25056,2459 @@ log193（v04.54）：三轮全部 `heap_mb=14 applied -> Java heap 14680064 byte
 
 **未处理**：`tools/slim_cmake.py` 的 `MARKER` 里版本号写死 `04.54`，当前是 04.55。下次有人写长后再跑它，版本号会被改回 04.54。
 该文件另一会话有未提交改动，我没碰；报告给用户。
-## 2026-11-07 v04.56：UC 卡初始化根因——签名校验是第一个 throw，把全部自愈逻辑挡在外面
 
-### 结论
 
-v01.50..v01.54 那一整套 RMS 自愈（`salvage (bad header)` / `salvage (bad chain)`
-/ `salvage (empty header, live blocks present)`）**全部位于签名校验之后**，而签名
-校验是 `if (dbHeaderData[i] != DB_SIGNATURE[i]) throw new RecordStoreException(
-"invalid record store contents")`。头部读不出来（最常见的一种损坏）恰好走不进任何
-修复分支，直接抛异常。UC 启动路径没 catch 它 → 线程静默死 → 卡在初始化。
+## 2026-11-07 v04.57：JIT 遇 double 就不编译（选项 A）+ 回答"为什么会不同序"
 
-这就是"之前修好了、现在又出现"的真相：不是修复被回退，是**修复覆盖不到这种损坏
-形态**。
+**产物**：`vita-port/out/vpk/midp_vita_v04.57.vpk`。FP 闸门全绿。**未在真机运行。**
+仅改 `phoneme-cldc/src/vm/share/handles/Method.cpp`（`#if defined(VITA)`）。
 
-### log193 事实
+### 改了什么
+`Method::compile` 在真正开始编译前，扫一遍字节码：出现任何 double 字节码（dload/dstore/dstore_n/daload/dastore/
+dadd/dsub/dmul/ddiv/drem/dneg/i2d/l2d/f2d/d2i/d2l/d2f/dcmpl/dcmpg/dreturn/dconst_0/1，`wide dload/dstore`，
+以及 `ldc2_w` 指向 double 常量）就 `set_impossible_to_compile()` 并返回 false，方法永久走解释器。
+扫描用现成的 `Bytecodes::length_for(this,bci)` 安全跨过 tableswitch/lookupswitch/wide。
+已验：新对象 `_MergedSrc004.o` 的 `Method::compile` 里有字节码值比较（dload=0x18、dconst_0=0x14），其他 double 码由编译器聚合进值域分支。
+**副作用**：凡含 double 的方法都留解释器，JIT 收益缩水；但正确性优先。验收看真机 log 的 `[m3g] jitfp` 三行应全 20/20（even with JIT on），
+`calls/s` pass3 不会明显升高（探针方法含 double，不再被编译）。
 
-**不是 coreA 一个库坏了，是所有 store 都一样**：
+### 为什么 JIT 的 double 和解释器不同序（回答"是不是适配问题"）
+不是"适配问题"，是**纯软件浮点平台的字节序约定被原样带到了硬浮点 Vita 上**：
+1. phoneME 的 ARM 解释器是为**无 VFP 的软浮点设备**写的：double 在 Java 栈/寄存器里是"两字"，高字、低字各自独立搬运，
+  字序由编译期宏 `MSW_FIRST_FOR_DOUBLE` 决定。sun 的老 ARM 是 mixed-endian（内存小端、但 FPA/VFP 的 double 是两个独立单精度寄存器，
+  高字在低地址），所以 sun 的 ARM 端口把这些宏设成 true。
+2. `rebuild_vm.sh` 里给所有 VM 对象强加 `-DMSW_FIRST_FOR_DOUBLE=1`，是在 11-04 为了让链接自检 `_rom_linkcheck_mffd_true`
+   匹配**冻结的 Interpreter_arm.s**。那个 `.s` 是多年生成、按 M(大)SW-first 生成的。所以"解释器高字在低地址"不是新引入的错，
+   是 sun ARM soft-FP 的历史遗产被 freeze 成永远 MSW-first。
+3. 而 C++ 编译器（`-mfloat-abi=hard`）和 JIT 走的 VFP 路径，double 是**原生小端**（低字在低地址，`fldd/fstd` 整 8 字节）。
+4. 于是同一个宏一次决定了两边：宏=1 对解释器/ROM 正确（这就是当初能链接、逻辑没崩的原因），却让 JIT 和 C++ 访问器
+   （`__JHI/__JLO` 等）读反——这就是之前"字序"问题（v04.50）和现在"JIT 边界 double 互换"（log194）的共同根。
+一句话：**一个 MSW-first 宏被同时塞给了 hard-FP 目标的两不相容半边**，sun 的 soft-FP 约定和 Vita 的 hard-FP ABI 撞在一起。
+彻底解决是让解释器/JIT/ROM 统一字序（选项 B，动冻结的 .s + ROM 约定，风险高），本次用选项 A 绕过。
+
+
+## 2026-11-07 待办：选项 B —— 统一 double 字序（根治 JIT/解释器浮点分裂）
+
+> 这是"每次都回头拆同一个雷"的那个雷。当前 v04.57 用选项 A 绕过（JIT 遇 double 不编译），正确但牺牲 JIT。
+> 选项 B 是唯一根治：让解释器、JIT、ROM、C++ 库对 double 的字序一致。**风险高，动冻结产物与 ROM 约定，未启动。**
+
+### 现状（已经核实过的三条事实，见 "log194 分析" 一节）
+1. 解释器（冻结的 `Interpreter_arm.s`）：double 在 Java 栈/寄存器里是 MSW-first（高字在低地址），
+   字序由 `MSW_FIRST_FOR_DOUBLE`（=1）决定，`msw_from_double_pair`/`lsw_from_double_pair`（SourceAssembler_arm.hpp:292）。
+2. JIT（`CodeGenerator_arm.cpp` 的 `load()`/`store()`）：`fldd/fstd` 整 8 字节，原生小端（低字在低地址）。
+3. C++ 库（`__JHI/__JLO`、`jdouble_from_*`）：v04.50 已用 `JDOUBLE_MEM_HI_WORD/LO_WORD` 改成跟随 `__FLOAT_WORD_ORDER__`（小端）——
+   **C++ 这边已经统一到小端了**。所以剩下的裂缝只在：解释器 ↔ JIT、解释器 ↔ C++ 之间的边界。
+
+### 两条路线，选一条（二选一，别混）
+- **路线 1：全改成 MSW-first（跟着解释器走）**。JIT 的 `fldd/fstd`、`fmdrr/fmrrd`、`vsetup_c_args` 的 double 拆字改成高字在前；
+  把 `MSW_FIRST_FOR_DOUBLE=1` 变成全真。代价：C++ 硬浮点调用（`-mfloat-abi=hard`）拿到的 double 得在边界处显式换序，
+  JIT 里所有 double 立即数/常量搬运都要跟着改。
+- **路线 2：全改成小端（跟着 VFP 走）**。把解释器/ROM 的 double 从 MSW-first 改成小端，重新生成 `Interpreter_arm.s` 和 ROM 常量布局。
+  代价：动冻结的 `.s`（重建它已被验证可行：v03.11 记录 loopgen 全量重生成字节一致，见 BUILD_QUICKSTART 坑 10）；
+  但 ROM 化（`ROMImage.cpp` 里 double 常量的字序、`_rom_linkcheck_mffd` 自检、`ConstantPool::double_parts_at_put`、
+  `BytecodeOptimizer`）也要跟着改，且 romgen 是宿主 x86 端，cross-generator 字序（`TARGET_MSW_FIRST_FOR_DOUBLE`）得一起对齐。
+
+### 倾向建议
+路线 2（统一到小端）更符合"hard-FP Vita"的事实：VFP 是原生小端，C++ 库已经改到小端，只剩解释器/ROM 是历史 MSW-first。
+但路线 2 的工程量大（重新生成 `.s` + romgen cross-generator 字序 + 全量真机回归）。**在路线 2 落地前，选项 A 就是安全垫。**
+
+### 落地路线 2 需要的 checklist（细化，未做）
+- [ ] 列出所有读 `MSW_FIRST_FOR_DOUBLE` 的源码点（`grep -rn MSW_FIRST_FOR_DOUBLE phoneme-cldc/src`），逐个归类：
+      解释器生成器 / JIT 代码生成 / ROM 写入 / ROM 读取 / C++ 访问器。
+- [ ] `Interpreter_arm.s`：用 loopgen 全量重生成（`+GenerateGNUCode`），确认新生成的是小端约定；否则改生成器。
+- [ ] `ConstantPool::double_parts_at_put` / `double_at`：VITA 下当前"slot0=高字"，改成小端后要反过来，且 `double_at_native`（v04.53）可删。
+- [ ] ROM 自检 `_rom_linkcheck_mffd`：两边统一后宏可以不再强制 =1（但冻结 `.s` 重生成后其引用也会变，需重新对账）。
+- [ ] `BytecodeOptimizer`、`SourceObjectWriter`、romgen 的 cross-generator 字序（宿主 x86 ↔ 目标 ARM）一致。
+- [ ] JIT 里 double 立即数/常量/`vsetup_c_args` 拆字确认已是小端（路线 2 下应该已经天然对）。
+- [ ] 移除 v04.57 选项 A 的 `#if defined(VITA)` 检测，恢复含 double 方法的 JIT 编译。
+- [ ] 移除 `JitSelfTest`（问题确认后应删）。
+- [ ] 全量验证：FP 闸门 + `jitfp` 全 20/20 且 `calls/s` 第三轮明显升高（证明真的又编译 double 方法了）+ 真机 BioMain/NFS 帧时间与建模。
+
+### 本次没做
+只记录待办，没改任何代码。
+
+
+## 2026-11-07 log195 分析（v04.57 真机）：建模/贴图正常，仍卡 —— 卡的不是浮点
+
+**对照**：log195 = BioMain 14MB + JIT（`compile-requests=1148 produced=812`，v04.57）。
+
+### 修好了的（v04.57 选项 A 生效）
+- `jitfp`：pass2/3 从 log194 的 5/20 变成 **19/20**，`calls/s` 2万→10万（探针仍被编译，因为 19 个探针不含 double）。
+  唯一还错的 `dinst=0(want 6500000)`：实例字段是 double，而 `getfield/putfield` 是通用字节码，我的 v04.57 只拦了 double 专属字节码 + `wide dload/dstore` + `ldc2_w`，
+  **漏了"字段是 double"的情况**（`getfield`/`putfield` 本身不带类型，类型在字段描述符里）。待修：把 `getfield/putfield/getstatic/putstatic` 解析字段签名含 `D` 也算 double。
+- `skin bind` 全部 `singular=0`、`bones=` 恢复 38/26/40/40/26/40；NaN=0、ZERO=0、异常=0。建模和贴图正确。
+
+### 还卡（与浮点无关）
+- 帧耗时：`total=273~355ms`、`drawMesh=196~405ms(x2~3)`，对比 log193（无 JIT）的 `total=120~142`、`drawMesh=36~51`。
+- 渲染规模两轮几乎一致（162 帧/261 draw/24.2 万顶点 vs 160 帧/275 draw/24.7 万顶点），后端都是 hardware，时钟都卡在 arm=333MHz。
+- `drawMesh` 的 `mesh: app+tex=0 mvp+idx=0`、`uv=0 mvp+state=0`，说明 `mvp` 计算(pt22)、setMvp/setState/setFog(pt13)、uv 解码(pt12) 都≈0，
+  236ms 几乎全在 `NativeBridge.draw` 这个 KNI native 调用上。`present` 只有 22~30ms（GPU 提交正常）。
+- `drawMesh`、`Matrix4.mul`、`shade` 的字节码都不含 double（javap 核实），所以 v04.57 没拦它们，它们被 JIT 编译了。
+
+### 结论（有证据 + 待验证）
+- 建模/贴图已经修好，**卡顿不是浮点错误**。
+- 卡顿与 JIT 强相关（唯一变量），但"JIT 让 vitaGL 光栅化本身变慢 6 倍"在物理上说不通；更可能是 JIT 编译的渲染方法里，
+  KNI native 调用（`NativeBridge.draw` 走 `invoke` 通用路径的 `commit_changes`+`flush_frame`+`set_kni_parameter_base`）在热循环里放大了开销。
+  这条是**推断**，还没坐实。
+- **一锤定音的验证**：同一 14MB，`game.cfg` 写 `jit=0` 再跑 BioMain。若 `drawMesh` 回到 ~40ms，坐实是 JIT 负优化；若仍 ~200ms，则另有原因（如 14MB 堆的分配压力）。
+
+### 待修（明确）
+1. v04.57 的 double 检测漏了 `getfield/putfield/getstatic/putstatic` 且字段签名含 `D` 的情况（这解释 dinst 错）。
+2. 若 `jit=0` 坐实负优化，则需要决定：JIT 遇到 `NativeBridge.draw`（KNI 调用）是否也退回解释器，或查 JIT native 调用路径的额外开销。
+
+
+## 2026-11-07 log195 补充（log193 就是 14MB 无 JIT 对照）：坐实卡顿 = JIT 负优化
+
+上一节"log195 分析"写"需 jit=0 再验证"——**不需要**，log193 已经是 14MB + `jit policy=0`（`heap_mb=14 applied`、`UseCompiler(post)=0`）。
+三方对照（同一 BioMain，全部 14MB 堆，同一硬件后端、顶点量 24 万级、arm=333MHz）：
+
+| log | 版本 | JIT | drawMesh | render |
+|---|---|---|---|---|
+| log193 | v04.54 | 关 (policy=0) | **36ms** | 74ms |
+| log194 | v04.54 | 开 | 281ms | 303ms |
+| log195 | v04.57 | 开 | 236ms | 315ms |
+
+结论：
+1. **14MB 堆不是原因**（log193 证明 14MB+无 JIT 流畅）。
+2. **JIT 是原因**，且与浮点无关（v04.57 已修浮点，建模/贴图对，但 drawMesh 仍 236ms）。
+3. 卡顿点是 `NativeBridge.draw` 这个 KNI native 调用：`drawMesh` 内部计时子项全 0，236ms 全在 native 调用上。
+   最可能机制（推断）：JIT 编译的渲染方法（drawMesh/shade/Matrix4.mul，字节码都不含 double，未被 v04.57 拦）里，
+   每次 `NativeBridge.draw` 走 `invoke` 通用路径的 `commit_changes`+`flush_frame`+`set_kni_parameter_base`，
+   在每帧 2-3 次 draw 的热循环里放大。要坐实需查 `CodeGenerator_arm.cpp` 的 native 调用代码或做单帧 profile。
+
+### 下一步（二选一或并列）
+- A'. 把 `NativeBridge.draw` 这类高频 KNI 调用所在的方法也纳入"退回解释器"（在 v04.57 的检测里，遇到 `invokestatic NativeBridge.draw` 之类的
+  KNI 调用就 `set_impossible_to_compile`）。改动小，但会退回几乎整个渲染链，等于是"渲染全程解释器"，JIT 只剩菜单/逻辑。
+- B'. 查清 JIT native 调用的真实开销来源（`CodeGenerator_arm.cpp` invoke 路径），看能否优化而不是退回。
+  优先怀疑：`frame()->commit_changes(callee)` 与 `flush_frame` 每帧重复；对比解释器 `invoke_native` 是直接跳转。
+
+## 2026-11-07 log195 分析（v04.57 真机）+ v04.58 诊断：RMS 读取一直失败，不是新回归
+
+### 「之前没有这个问题」——查证结果：这个问题一直都在
+
+跨日志统计 `[rms] open` 与「头部五字段全零」的比例：
+
+| 日志 | 版本 | open 次数 | 全零次数 |
+| --- | --- | --- | --- |
+| log182/184/186/189/191 | v04.20~v04.50 | 无 | 无 |
+| log193 | v04.54 | 17 | **17** |
+| log194 | v04.54 | 15 | **15** |
+| log195 | v04.57 | 25 | **22** |
+
+**100% 的 open 都是全零**，从 log193（v04.54）起就是这样。v04.54 时代它是
+`throw new RecordStoreException("invalid record store contents")`，异常被
+MIDlet/框架吞掉或让 MIDlet 死掉，**日志里看不到**。v04.56 我把它改成 salvage
+之后，真相才被打印出来（`[rms] salvage (bad signature)` × 44）。
+
+所以「之前没有」是**症状没暴露**，不是问题不存在。这一点我上一轮判断错了——
+我当时说"不是新回归"是对的，但没给出这个比例证据。
+
+### 用户提供的 appdb_1A35：**磁盘上的文件全部健康**
+
+逐个解析前 40 字节：
+
+| 文件 | 大小 | 签名 | next_id | live | ver | data_size | free |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| FFFFFFFFB.db | 144 | midp-rms ✅ | 2 | 1 | 1 | 104 | 0 |
+| FFFFFFFFG2.db | 51344 | midp-rms ✅ | 23 | 22 | 22 | 51304 | 0 |
+| FFFFFFFFP.db | 168 | midp-rms ✅ | 2 | 1 | 1 | 128 | 0 |
+| FFFFFFFFV.db | 160 | midp-rms ✅ | 2 | 1 | 1 | 120 | 0 |
+| FFFFFFFFcoreA.db | 104 | midp-rms ✅ | 2 | 1 | 2 | 64 | 0 |
+
+**五个文件全部合法。** 数据没坏，坏的是读取。
+
+### 症状精确形态
 
 ```
-[rms] open name='0'     exists=1 next=0 live=0 ver=0 data=0 free=0
-[rms] open name='2'     exists=1 next=0 live=0 ver=0 data=0 free=0
 [rms] open name='coreA' exists=1 next=0 live=0 ver=0 data=0 free=0
+[rms] SALVAGE name='coreA' live=0 max_id=0 old_data_size=0 scan_end=40
 ```
 
-`RecordStoreImpl.java:1776` 那行打印的是**读取后的原始头部**，五个字段全 0 =
-`dbFile.read(dbHeaderData)` 读回空，缓冲区保持初始化的零值。
+`scan_end=40` 是关键：salvage 从偏移 40 开始扫，**第一次读就 EOF**。文件有 104
+字节。所以是「读 40 字节成功或不成功，但之后完全读不到」或「第一次读就返回 0，
+缓冲区保持初始零值」。
 
-- BioMain / 文件管理器也报同样状态，但它们容错 → 照常跑；
-- UC 不容错 → `Calling midpRunVm` 之后再无任何输出，卡死。
+### 源码里发现的两个真问题
 
-`suite=-1`（INTERNAL_SUITE_ID）说明走的是 suiteContainer 的路径基名，
-但**不是路径错**——路径错会导致 `exists=0` 走"新库"分支，而这里是 `exists=1`。
+1. **`RecordStoreImpl` 丢弃了 `read()` 的返回值**（原代码
+   `dbFile.read(dbHeaderData);`，v04.58 前一直是裸调用）。所以三种完全不同的
+   故障看起来一模一样：
+   - `got=0` —— 位置错 / 被 `logical_size` 拦断
+   - `got<40` —— 短读
+   - `got=40` —— 字节到了但不是头部
+   三份日志都没法区分，这是诊断盲区的根源。
 
-### 改动（`RecordStoreImpl.java`，v04.56）
+2. **`pcsl_file_read` 的 `logical_size` 钳制**（v01.47，vita_pcsl.c:1222）：
+   ```c
+   if (vf->logical_size >= 0 && pos >= vf->logical_size) return 0;
+   ```
+   `midp_file_cache_open` 里 `cachedPosition = 0`，而第二文件打开时会
+   `midp_file_cache_finalize(KNI_TRUE)` 放弃缓存但**不更新 `mFileCache->handle`**
+   —— 配对文件（db+idx 共享路径）时缓存状态可能失配。
 
-签名不匹配不再 throw，改为当作"受损库"：
+### v04.58 做了什么（只加诊断，不改行为）
 
-1. `salvageStore(recordStoreName, dbHeaderData)` —— 它只读 `RS6_DATA_SIZE` 和
-   `dbFile`，**从不看签名**，所以拿垃圾头部调用是安全的；它从字节 40 扫到物理
-   EOF 找活块。
-2. 恢复签名 + 保证合法最小值（`next_id >= 1`、其余 `>= 0`）+ 更新
-   `last_modified`，写回头部。
-3. **一行都不抛**。原来没处理该异常的 MIDlet 现在看到的只是一个空库。
+1. **Java 侧**（`RecordStoreImpl.java`）：读取前显式 `dbFile.seek(0)`，捕获返回
+   值，`!= 40` 就打 `[rms] header read SHORT name='X' got=N want=40`。
+   `IOException` 打 `header read FAILED`。
+2. **C 侧**（`vita_pcsl.c pcsl_file_read`）：短读时打
+   `[pcsll] SHORT read fd= pos= file= want= got= logical=`。
+   文件大小用 `sceIoGetstat` 取（**不能用 `sceIoLseek(SEEK_END)`——那会把位置
+   移到 EOF，诊断本身就会把好读变坏读**，这个坑我写第一版时踩了）。
 
-清不掉的活块由 `salvageStore` 内部既有的 v01.54 保护处理（"no live block found
-→ 保留字节不动"），所以不会把 5 KB 的库物理抹掉。
+诊断只在异常时打印，正常路径零开销、零刷屏。
 
-### 宿主验证（`/tmp/rmssig`，20 项断言全过）
+### 下一步（一次上机就能定性）
 
-四次真实损坏形态 + 一次对照：
+装 v04.58，开 UC，然后看：
 
-| 场景 | 结果 |
-| --- | --- |
-| A 全零头 + 一个活块（log193 形态） | 不抛、签名恢复、块被救回、头部写回 |
-| B 全零头 + 只有 40 字节（无从救） | 重置为 pristine 空库（= 手动删 rms） |
-| C 签名垃圾但字段正常 | 签名修好、live 数保留 |
-| D 健康库 | 零写入、字节不变（回归守卫） |
-| **E 对照：旧代码** | **确实 throw（这就是 log193）** |
+| 日志形态 | 结论 | 修法 |
+| --- | --- | --- |
+| `header read SHORT got=0` + `[pcsll] pos=0 file=104 logical=-1` | 位置对、文件对，但 `sceIoRead` 返回 0 | VitaSDK 读语义问题，需换读取方式 |
+| `got=0` + `logical=0` 或 `logical=40` | `logical_size` 钳制误伤 | 修 v01.47 的钳制范围 |
+| `got=0` 且 `pos` 不是 0 | 文件位置错乱（缓存/句柄家族） | 修 `midp_file_cache` 位置管理 |
+| `got=40` 但内容不对 | 读到了别的文件（路径解析错） | 修路径拼接 |
 
-### 产物验证（正确姿势）
+### 另：卡死主因是网络，不是 RMS
 
-`strings <ELF> | grep 'salvage (bad signature)'` = **0**，这是**正常的** ——
-PROJECT_MEMORY 早有记载：ROM 化会去掉方法名/字符串常量，不能用它判"改动没进产物"。
-正确做法是查 `classes.zip` 里的 class 字节：
+`net_log.txt` 末尾（v04.57）：
 
 ```
-salvage (bad signature)        -> FOUND
-invalid record store contents  -> absent     (旧 throw 已彻底移除)
+[NET] gethostbyname('10.0.0.172') = 10.0.0.172
+[NET] socket_open ip=10.0.0.172 port=80
+[NET] connect EINPROGRESS fd=12 (thread will block)   ← 到此为止
 ```
 
-时间戳链也单调：`RecordStoreImpl.class 01:26:17 → classes.zip 01:26:18 →
-midp_vita 01:26:56`。
-
-### CMake 约定（遵守）
-
-`CMakeLists.txt` 已精简到 414 行，`set(VITA_VERSION "04.55")` 在第 38 行且是唯一
-一个。本次**只改这一行为 04.56**，没有加任何说明块——版本说明写在本文件。
-
-### 还没回答的
-
-**为什么头部读不出来**（`dbFile.read` 返回不足 40 字节或读失败）。本次修的是
-"读不出来也能启动"，不是"不再读不出来"。两种可能：
-
-1. 文件本身是 0 字节或不足 40 字节 → 写入侧（`midp_file_cache` flush/close）；
-2. 文件正常但读到错位置 → 悬空句柄家族（v01.48 修过一次，可能没修全，
-   `midp_file_cache_seek` 的 `position >= 0` 判断仍可疑）。
-
-要定位需要 `ux0:/data/J2ME00001/rms/appdb_1A35/` 的真实文件：
-- 文件大小（0 / 40 / 数千字节？）
-- 前 40 字节是否 `midp-rms`
+`10.0.0.172` 是移动/联通 **CMWAP 代理网关**。前一次尝试是
+`connect FAILED SO_ERROR=60`（ETIMEDOUT），随后**重试同一个 IP 并永久阻塞**。
+UC 界面显示的"网络初始化"就卡在这里，与 RMS 无关。
 
 ### 教训
 
-1. **新增自愈逻辑时，先确认它前面有没有 throw。** 本次四个 salvage 分支写得都对，
-   但全部在一个必抛的栅栏后面，等于没写。修复能力取决于**最早的那道门**。
-2. **"之前修好了现在又出现"要先怀疑覆盖范围，而不是回退。** 我一开始查 git
-   找 RMS 改动是错的方向——改动没被动过，是坏的形态变了。
-3. **日志打印要在修复之前、打印原始读到的值**（v01.54 加的那行 `[rms] open`
-   是关键证据，否则只知道"抛了异常"，不知道"读到了全零"）。
-4. 判"改动进产物"用 `classes.zip` 里的 class 字节，不要用 ELF 的 `strings`
-   （ROM 化会吃掉字符串）。
+1. **「之前没有」要先用比例证明，不要用版本号推断。** 本次靠
+   `grep -c 'next=0 live=0 ver=0' / '\[rms\] open'` 得出 100%，才敢说"一直都有"。
+2. **丢弃返回值 = 制造诊断盲区。** `dbFile.read(x);` 这一行让三份日志都无法
+   区分三种故障。加一个 `int got =` 的成本几乎为零，价值极高。
+3. **诊断代码本身不能改变被测行为**：用 `sceIoLseek(SEEK_END)` 测文件大小会把
+   位置移到 EOF，直接毁掉它要观测的那次读。改用 `sceIoGetstat`。
 
-## 2026-11-06 v04.55：Mascot Capsule V3 —— 阶段 A 第一步，MBAC 格式在宿主上跑通
+## 2026-11-07 log195 的 JIT 分析：慢的不是 Java 代码，是 drawMesh 里 97% 的未计时区
 
-### 0. 为什么方向变了（先纠正上一轮的结论）
-
-上一轮我写"Mascot V3 做完也没法验证，因为规范找不到、本地 0 个游戏用它"。两点都错：
-
-1. **规范不用找**：`nikita36078/J2ME-Loader`（**Apache 2.0**，`(c) Yury Kharchenko`）里有完整实现
-   —— `ru/woesss/j2me/micro3d/` 约 168 KB / 5500–6000 行，其中 **`Loader.java`（30.8 KB / 958 行）
-   就是那个"不公开"的 MBAC 容器格式**。开源实现本身就是规范。
-2. **测试样本有**：`debug/3d_game2/fly_and_destroy_3d_176x220_188714.jar`
-   —— 引用 9 个 Mascot V3 类，带 **25 个真实 `.mbac`**（70 KB）。
-
-顺带确认：`khronos` 在 J2ME Loader 里 **0 命中** ⇒ **JSR-239 不做**（连最全的开源模拟器都不实现）。
-
-### 1. MBAC 容器格式（从 `Loader.loadMbacData` 反推 + 用真文件核对）
+### JIT 确实在跑（同一份日志里）
 
 ```
-off  type  field
- 0   'M','B'
- 2   u8    version        2..5
- 3   u8    0              must be 0
- (version > 3 only)
- 4   u8    vertexFormat   1=V1(fixed i16)  2=V2(bit stream)
- 5   u8    normalFormat   0=none  1=V1  2=V2
- 6   u8    polygonFormat  1/2/3；<3 表示"单纹理、无 C3/C4 计数"
- 7   u8    boneFormat     must be 1
- 8   u16   numVertices    <= 21845
-10   u16   numPolyT3 / 12 numPolyT4      三角形/四边形（带纹理）
-14   u16   numBones
- (polygonFormat >= 3, from 16)
-16   u16   numPolyC3 / 18 numPolyC4      三角形/四边形（顶点色）
-20   u16   numTextures    <= 16
-22   u16   numPatterns    <= 33
-24   u16   numColors      <= 256
- then, version == 5: numPatterns * (numTextures + 1) 组 u16 对
+round 0: jit cfg=2 -> policy=2
+[heapmem] chunk0 BACKED BY VM-DOMAIN MEMORY: 0x85d00000, 15728640 bytes
+vm UseCompiler(post)=1 <- actual round mode
+jit: round 0 done: UseCompiler=1 compile-requests=1148 produced-code=812
 ```
 
-**顶点是位流压缩的**（`readVerticesV2`），位序 **LSB-first**——`readUBits` 用
-`cache |= byte << cached` 从低位累计，然后取低 `size` 位：
+812 个方法编译并产出代码（log191 是 819，log189 是 204）。**JIT 引擎本身工作正常。**
+
+UC 那一轮是 `jit policy=0`（受 14MB 设置影响的那条路径），与 JIT 无关。
+
+### 定量对比：JIT 把「未计时区」放大了 15 倍
+
+`Renderer.java` 的 `drawMesh` 分项里有内外两层计时：
+`decode / skin / shade / draw / uv / mvp` 是内层，`drawMesh` 是外层整段。
+两者之差就是没有被任何计时点覆盖的代码。
+
+| 场景 | total | drawMesh | 内层已计时 | **未计时** | 未计时/已计时 |
+| --- | --- | --- | --- | --- | --- |
+| **log195 JIT（BioMain, 14MB）** | 380 | **274** | 17 | **257** | **15.0x** |
+| log193 解释器（BioMain, 14MB） | 130 | 46 | 28 | 17 | 0.6x |
+| log191 解释器（BioMain, 32MB） | 109 | 32 | 33 | ~0 | ~0 |
+
+**JIT 下 drawMesh 的 97% 时间落在计时点之外**，而解释器下这个比例是 37% / ~0%。
+
+这条数据推翻了我之前的两个猜测：
+- 不是「Java 逐元素计算变慢」——那些恰恰是**有**计时的部分，JIT 下反而只有 17ms
+  （解释器 28-33ms），JIT 在这一层是**更快**的；
+- 不是「14MB 堆导致」。同堆 14MB 下解释器 46ms，JIT 274ms，差 6 倍。
+
+### 未计时区里有什么（`Renderer.drawMesh` 787-940 行）
+
+按代码顺序，计时点之间夹着这些东西：
+
+1. `int[] order = new int[nSub]` —— **每个 mesh 每帧一次分配**
+2. `layerOf(mesh, s)` 排序循环（插入排序，nSub 个位数）
+3. `Matrix4.mul(mvp, view, model)` × 2（有计时，ptAdd(22)）
+4. **`pos = new float[n * 3]`** —— 每个 mesh 每帧一次，n 是顶点数
+   （BioMain 每帧 2-3 个 mesh，每个几百到几千顶点 → 每帧数 KB~数十 KB）
+5. `uv` 数组（惰性创建，条件同上）
+6. `byte[] rgba`（着色缓存，按 Material 一次）
+
+**这些全是「每次调用都新建数组」**。在解释器下分配本身很便宜（而且分配很快触发
+young GC，把代价摊平在总时间里）；JIT 下如果分配路径（`newarray` 快速路径、
+TLAB bump）被编译成走慢路径，就会变成纯开销，且不产生可观测的 Java 时间。
+
+### 最可疑的单点：`flush_icache` 的 syscall（v04.47）
+
+`JVMCompiledMethod::flush_icache()` 每个方法调用一次，812 个方法 = 812 次。
+而 `vita_vm_flush_icache()` 的实现有**无谓的失败尝试**：
+
+```c
+for (i = 0; i < MAX_CHUNKS; i++) {
+    if (chunks_vm[i] < 0) continue;
+    if (sceKernelSyncVMDomain(chunks_vm[i], start, size) == 0) return 1;
+}
+if (g_vm_keep_uid >= 0 && ... in range ...)          /* 跨轮常态走这里 */
+    if (sceKernelSyncVMDomain(g_vm_keep_uid, start, size) == 0) return 1;
+```
+
+v04.49 之后**堆块在两轮之间不在 `chunks_vm[]` 里**（它被移进 `g_vm_keep_*`），
+所以每轮第一个方法是：`chunks_vm[0]` 先试一次（成功，因为分配时就填了）——
+实际不会失败。但**编译期发生在轮内，`chunks_vm[0]` 是有效的**，所以这条不是主因。
+
+不过它仍然是 812 次 syscall。按 Vita 的 syscall 开销（进程调用 ~1-3μs）算，
+812 × 3μs ≈ 2.4ms，**不足以解释 257ms**。
+
+### 结论与下一步
+
+**慢的 257ms 在 drawMesh 的未计时区，最可能是每帧的数组分配 + 分配触发的 GC。**
+
+验证方法（一次上机，不改代码逻辑，只加计时）：
+
+在 `Renderer.drawMesh` 里再插 2 个计时点，把未计时区切成三段：
+- `ptAdd(23, ...)` 放在 `order`/排序之后（量「每帧小分配 + 排序」）
+- `ptAdd(24, ...)` 放在 `pos = new float[n*3]` 之后（量「顶点数组分配」）
+- 剩下 `drawMesh - 24` 就是 `uv`/`rgba`/`g.drawMesh` 调用
+
+如果 `24 - 23` 在 JIT 下显著大于解释器，就锁定是数组分配；
+那就改用**每帧复用的静态 scratch 数组**（按需扩容），彻底消掉这条路径。
+
+### 需要纠正的判断
+
+我在 log193 那轮说「JIT 慢 4-5 倍，可能是生成代码质量差」。现在数据更细：
+**JIT 在内层计时段是更快的（17 vs 28-33ms）**，慢的是未计时段的分配。
+所以「phoneME ARM JIT 代码质量差」这个结论**下得太早**，应当撤回。
+真正要修的是每帧分配，这对解释器也有好处。
+
+### 教训
+
+1. **分层计时能定位到「哪一段」，但要看内外层之差，不能只看总和。**
+   `drawMesh` 274ms 而内层合计 17ms 这件事，在只看 total 时完全看不出来。
+2. **「JIT 更慢」不等于「JIT 生成的代码更差」。** 本次内层计时段 JIT 反而更快；
+   慢的是没有被任何计时覆盖的分配路径。先分段，再下结论。
+3. 同一份日志里 JIT 轮和解释器轮并存（因为中途改了堆设置），是天然对照组，
+   比不同日志比较可靠得多。
+
+## 2026-11-07 v04.59：JIT 未计时区的分段探针（承接 log195 分析）
+
+### 上一轮结论回顾（log195）
+
+`Renderer.drawMesh` 有内外两层计时，差值就是没人计时的代码：
+
+| 场景 | drawMesh | 内层合计 | 未计时 | 倍数 |
+| --- | --- | --- | --- | --- |
+| **JIT（14MB）** | 274ms | 17ms | **257ms** | **15.0x** |
+| 解释器（14MB） | 46ms | 28ms | 17ms | 0.6x |
+
+**JIT 下 97% 的 drawMesh 时间在计时点之外。** 而内层计时段 JIT 反而更快
+（17ms vs 28-33ms），所以「JIT 生成代码差」这个结论是错的，已撤回。
+
+### 这轮做了什么：把未计时区切成两段
+
+`jsr184/.../m3g/Renderer.java`：
+
+- 计时数组 `ptMs`/`ptN` 从 24 扩到 **26**（索引 0..25）
+- 新增 **slot 23**（`dbg=`）：进入 submesh 到 `ptAdd(21)` 之间。
+  包含 index buffer 遍历、Appearance 各 getter、字段抽取、material 查找。
+  起点 `ptm0` 在循环第 2 行取。
+- 新增 **slot 24**（`preDraw=`）：`ptAdd(13)`（setMvp/setState/setFog 之后）到
+  `NativeBridge.draw()` 调用前。**这一段里就是 `gmesh#` / `skin#` /
+  `ndc winding` 三个调试块**，外加 `flipWinding()`。
+- 报告行尾部加 ` dbg= ptN preDraw= ptN`。
+
+**注意 `ptm` 的复用**：`ptm` 在 983 行取、`ptAdd(13, ptm)` 在 989 行用，到 1211
+行 `ptAdd(24, ptm)` 之间**没有被重新赋值**（已逐行确认），所以 slot 24 的区间
+正好是「state 设置完 → draw 调用前」，语义正确。
+
+### 为什么怀疑调试块
+
+三个 debug block 的条件都是限次的（`dbgGameMesh < 16`、`dbgSkinDump < 6`、
+`dbgWindingSamples` 到 3 就定论），但：
+
+- **守卫表达式本身在热路径上**（每次 submesh 都要算
+  `g.vpDrawH != 140 && (dbgDraws % 200) == 1`，其中 `%` 是除法）；
+- `gmesh` 块里有 `try/catch` + `StringBuffer` 拼接 + 十几次 float 乘法；
+- `skin` 块里对**全部顶点**做 AABB 扫描（`for i < n`，n 可达数千）
+
+在解释器下这些块即使偶尔执行也只占一次迭代的时间；**JIT 下如果编译器把
+`try/catch` 区域或 `%` 运算编译成低效代码，代价会被放大**。这正是「未计时区
+15 倍」的可能来源之一。
+
+### 上机后如何判读
+
+装 v04.59，`jit=2` + `heap_mb=14` 开 BioMain，看 ptime 行的
+`dbg=` 和 `preDraw=`：
+
+| 观测 | 结论 | 下一步 |
+| --- | --- | --- |
+| `preDraw` 占了未计时区的大部分 | 就是那三个调试块 | 给它们加 `static final boolean` 总开关（编译期常量，javac 会整块删除），默认 false |
+| `dbg`（slot 23）占比大 | Appearance getter / material 查找的开销 | 按 Material/Appearance 做实例缓存，避免每帧重复 getter 链 |
+| 两者都不大 | 剩下的就在 `ptAdd(21)` 之前的 `layerOf` 排序或 `flipWinding` | 再切一段 |
+
+**这三种情况都能被一次上机区分**，不需要再来一轮猜。
+
+### 判断原则（写给下一次）
+
+先分段、再归因。log195 里 `total=380 / drawMesh=274 / 内层=17` 这三个数字
+放在一起就已经说明「问题在未计时区」，但**未计时区里有什么需要再切**。
+这次加的 `dbg`/`preDraw` 就是把 257ms 分成两半，成本是两个
+`currentTimeMillis()` 调用 + 两个 `long[]` 元素。
+
+### 顺带
+
+- `ptAdd` 用 `System.currentTimeMillis()`，精度 1ms。对 274ms 这种量级够用，
+  但如果切出来的某一段只有 0-1ms，就**不能**据此判断「这段没问题」——
+  需要改用 `java.lang.System.currentTimeMillis` 之外的手段（无），或者把
+  PT_WIN 拉长到 100 帧看累计。
+
+
+## 2026-11-07 选项 A 已还原；选项 B 尝试后被工具链阻塞（未落地，工作区已复原）
+
+### 已做
+1. **还原选项 A**：删掉 `Method.cpp` 里 v04.57 的 double 字节码阻断（49 行全部移除，`git status` 干净）。
+2. **选项 B 的关键发现（读代码，有结论）**：`JVM.cpp:690-721` 有启动自检，明确写着——**小端主机上
+   `MSW_FIRST_FOR_DOUBLE` 必须为 false**。sun 的设计意图就是"小端平台用 LSW-first"。我们一直在 romgen（宿主 x86 小端）
+   和目标 ARM 上都传 `=1`，**违反了 sun 自己的断言**。这是整个浮点字序问题的原始出处。
+3. **选项 B 的改动清单已确认**（三处必须同步，缺一不可）：
+   - `phoneme-cldc/build/vita_arm/vita_arm.cfg`：目标 ARM `MSW_FIRST_FOR_DOUBLE := false`，
+     romgen 分支 `TARGET_MSW_FIRST_FOR_DOUBLE := false`。
+   - `rebuild_vm.sh`：`CPP_DEF_FLAGS_TARGET` 里 `-DMSW_FIRST_FOR_DOUBLE=0`。
+   - ROM 侧：`MIDP.gmk:248` 给 `ROMImage.o` 硬编码 `=1`，用 `vita_overlay_rules.mk`（`build_vita.sh` 生成）加一条同名
+     `ROMImage.o` 规则覆盖它，不改上游 `MIDP.gmk`。`ROM_DOUBLE`（ROMImage.hpp:214）会自动跟着宏变，无需手改。
+
+### 阻塞点（决定性的，未解决）
+**`Interpreter_arm.o` 必须按新宏重新生成，但 loopgen 跑不起来。**
+- 真正出货的 `Interpreter_arm.o` 是从库里取的**冻结产物**（99292 B，按宏=1 生成）——改宏后它会和 JIT/ROM 不一致。
+- 重新生成需要 loopgen 可执行文件，但 `build/vita_arm/loopgen/` 下**没有任何可执行文件**；
+  `rebuild_vm.sh` 一直报 `loopgen] Error 1`，缺的符号全是 vita-port 层的：
+  `vita_splash_entries / vita_splash_tick / vita_splash_stage / vita_splash_preload_done / crumb_printf /
+   _current_thread / current_thread_to_primordial_fast / fast_memclear / shared_entry`。
+- 现存 `loopgen/app/Interpreter_arm.s` 只有 17758 B、`.arch i486`、无 `bc_impl`，是 `+GenerateGPTableOnly` 的 GP 表，
+  **不是**完整解释器（BUILD_QUICKSTART 坑 10 明确说过不能拿它当解释器）。
+
+### 结论
+方案 B 的前置条件是**先让 loopgen 在宿主上链接成功**（补齐上面那些 port 层桩）。这不是改宏的问题，是构建工具链的洞。
+在 loopgen 修好之前，改这几处宏只会产出"解释器 MSW-first + JIT/ROM 小端"的**更糟**的混合体，所以已经**全部还原**，
+工作区回到 v04.58 的一致状态（`git status` 干净，宏值 true/1）。
+
+### 下一步（选项 B 的真实第一步）
+修 loopgen 的宿主链接：给上面 9 个符号提供宿主桩（类似 `vita-port/src` 里已有的 splash/crumb 实现，但宿主要空实现），
+让 `loopgen -generateoptimized +GenerateGNUCode` 能产出完整 `Interpreter_arm.s`；然后才动宏、重编、真机验证。
+
+
+## 2026-11-07 选项 B 的重要否定结论：`MSW_FIRST_FOR_DOUBLE` 不影响解释器的 double 栈序
+
+**做了什么**：修好 loopgen 的宿主链接（见下），真正跑起来并用 `-generateoptimized +GenerateGNUCode` 生成了完整
+`Interpreter_arm.s`（441533 B，与冻结版同尺寸），然后分别用 `MSW_FIRST_FOR_DOUBLE=true` 和 `false` 各生成一次，
+`diff` 结果：**两份 .s 完全相同，差异 0 行**。
+
+**结论（决定性，推翻了上一节的前提）**：
+- `MSW_FIRST_FOR_DOUBLE` **不决定**解释器里 double 的内存/栈布局，所以"改宏 + 重生成解释器"这条路走不通。
+- 读生成物确认原因：`bc_impl_dload_internal` 是 `ldr r0,[r4,#-4]` / `ldr r2,[r4]` / `str r2,[r6,#-4]!`，
+  `bc_impl_dstore_internal` 同构，`bc_impl_dmul_internal` 是 `ldr r1/r2/r3,[r6],#4` 后 `bl jvm_dmul`——
+  **都是整字搬运、不换序**，即解释器一直就是把 double 按内存顺序原样搬。
+- 该宏真正的用点只有 `TemplateTable_arm.cpp:352`（`bc_dconst`，小的 double 常量）和 `:982`（`bc_dneg`，翻转符号位选哪个寄存器），
+  都是"寄存器对里哪个是高字"的判断，与内存布局无关。
+- 因此 v04.50 把 C++ 库统一到小端、以及 JIT 用 `fldd/fstd`，**其实和解释器的内存布局是一致的**；
+  真正错的地方只在"寄存器对/常量的高低字判断"这类点，不是整套边界互换。
+
+**这条纠正了 "log194 分析" 一节里"JIT 与解释器对内存/栈里 double 的字节序约定相反"的说法**——那句话说过头了。
+log194 的 `jitfp` 15/20 错是事实，但归因需要重查（可能集中在 `bc_dneg`/`dconst` 那条寄存器对上，而不是全部 double 边界）。
+
+### 本次的正面成果（保留）
+1. **loopgen 现在能在宿主上链接成功**（3,712,288 B 可执行），这是之前一直缺的能力（`rebuild_vm.sh` 里那条
+   `loopgen] Error 1` 一直是"预期失败"）。做法：
+   - 新增 `phoneme-cldc/src/vm/os/vita/loopgen_host_stubs.c`：为空实现/`abort()` 桩，提供
+     `fast_memclear`、`shared_entry`、`current_thread_to_primordial(_fast)`（ARM 汇编 bind_global 标签，宿主没有）
+     与 `crumb_printf`、`vita_splash_stage/entries/tick/preload_done`（vita-port 层）。头注释写明为何安全：
+     loopgen 只生成代码、不执行 VM。
+   - `vita_arm.cfg` LoopGen 分支：`Obj_Files += loopgen_host_stubs$(OBJ_SUFFIX)`，并加一条
+     `%$(OBJ_SUFFIX): $(WorkSpace)/src/vm/os/vita/%.c` 规则（`IsLoopGen=true` 专用，不影响目标构建）。
+   - 桩的签名按 `vita-port/src/vita_splash.h` 的真实原型写（`stage` 收 `const char*`、`entries` 收 `int`）。
+2. 生成了完整 `Interpreter_arm.s`（441533 B）并验证可汇编（97528 B 目标文件），与冻结版 `Interpreter_arm.o`（99292 B，
+   含 patch_interp 前状态）量级一致。
+
+### 状态
+- `vita_arm.cfg` 的宏已全部恢复 true/1（未改字序），工作区只剩桩文件与两处 cfg 新增（6 行）。
+- **未产生任何出货改动，未重编库，未改变 v04.59 行为。**
+- 下一步（若要继续追 JIT 浮点）：从 `bc_dneg`/`dconst` 的寄存器对 + JIT 的 `Value::lo_bits()/hi_bits()` 入手，
+  用 `jitfp` 的 15 个失败探针逐个对照，而不是再假设"整套字节序相反"。
+
+
+## 2026-11-07 JIT 浮点继续排查：排除了三条假设，改用细分探针
+
+继续追 `jitfp` 15/20 失败，本轮**排除了三个假设**（都有代码/运行证据），避免后续重复走：
+
+1. **不是 libcldc_vm.a 或解释器辅助函数的问题**：在 v04.59 的 ELF 上跑 fpmodel，`mathfull` 42/42、`bitsnat` 42/42，
+   校准 0 不一致。→ 问题只在 JIT 生成的代码里。
+2. **不是 `Value` 的 double 立即数布局**：`Value::set_double` 用 `*(jdouble*)&_low`（`_low` 是低地址，小端=低字），
+   `as_double` 同构；`set_registers(low, high)` → `_low=low,_high=high`，与 ARM `fmdrr Dd,Rt,Rt2`（Rt=低字）语义一致。
+   `ensure_in_float_register`/`ensure_not_in_float_register` 的 `fmdrr`/`fmrrd` 参数顺序也正确。
+3. **不是 VFP 指令编码把 d 寄存器当 s 编**：`Assembler_arm.hpp:829` 的 `F(mnemonic,...)` 宏统一用
+   `d = sd - s0; Fd = d>>1; D = d&1`，所以 `allocate_double_register()` 返回的 s 空间偶数编号（s0/s2/s4…）
+   经 `>>1` 正好得到 d0/d1/d2，`D` 位对。检查过 `i2d`（`fmsr`+`fsitod`）、`f2d`（`fcvtds`）、`d2i`（`ftosizd`）、`d2f`（`fcvtsd`）四处。
+
+### 一个反直觉的实测事实（值得注意）
+`jitfp` 里 **`f2d` 通过、`i2d` 失败**，而两者结构相似；**`l2d` 通过**（它走 `vcall_simple_c_runtime` 的 C 调用路径，
+不是内联 VFP 指令）。通过的 5 个是 `f2d/dneg/dabs/dinst/l2d`，失败的 15 个里既有纯 VFP 内联（`i2d/d2i/d2f/dconst/dlocal/dcmp`），
+也有字段/数组访问（`darray/dstatic`）。**没有任何一条假设能同时解释这个组合**，所以不再继续静态猜。
+
+### 下一步：细分探针（一次真机就能定位）
+把失败的探针拆到"单条字节码"粒度，例如把 `dconst` 拆成：
+`a) 只有 ldc2_w`、`b) ldc2_w + dmul`、`c) ldc2_w + d2i`；`darray` 拆成 `daload`/`dastore` 单独测。
+配合"每轮打印 `UseCompiler` 与探针是否被编译"（已有 `calls/s` 作旁证），一次日志就能指出具体是哪条字节码生成的代码错了。
+
+
+## 2026-11-07 v04.60：找到 JIT 浮点错误的真正根因 —— `ConstantPool::double_at` 把静态 double 字段全变成 0
+
+**产物**：`vita-port/out/vpk/midp_vita_v04.60.vpk`，FP 闸门全绿。**未在真机运行。**改动只有 `ConstantPool.hpp` 一处。
+
+### 根因（由失败探针的数值反推出来的，不是猜）
+log195 的 `jitfp` 失败值里有两条精确线索：
+- `dcallarg` 期望 750000，实测 **250000**。该探针是 `id(dHalf + 0.25)`，若 `dHalf` 读成 0 则正好是 0.25。
+- `d2f` 期望 2500000，实测 **-500000**。该探针是 `(float)(dIn1 - 0.5)`，若 `dIn1` 读成 0 则正好是 -0.5。
+
+两个都指向同一件事：**static double 字段的值是 0**。链条：
+1. `InstanceClass.cpp:1040` 用 `cp().double_at(initval_index)` 读 `static double X = <常量>` 的初值。
+2. 旧的 `double_at`（VITA 分支）用 `jdouble_from_msw_lsw(slot0, slot1)`，而该函数跟随 `MSW_FIRST_FOR_DOUBLE=1`
+   → `words[0]=高字`，小端 C double 把 `words[0]` 当**低**字 ⇒ **高低字互换**。0.5 变成 5.295e-315。
+3. `double_field_put` 在 `HOST_LITTLE_ENDIAN` 下是 `*addr = value`（内存序写），把这个近 0 的次正规数写进字段。
+4. 解释器 `bc_fast_getstatic` 的 `T_DOUBLE` 分支是 `ldr A_LOW,[obj+off]` / `ldr A_HIGH,[obj+off+4]`——**整字搬运不换序**，
+   所以读到的就是 5.295e-315；VFP 的 FZ（flush-to-zero，`jvm_set_vfp_fast_mode` 设的 0x3000000 打开 FZ+DN）把它变成 **0**。
+
+**宿主验证（/tmp/da.c）**：对 0.5 / 3.0 / 2.25 / 6.5 四个值，旧路径全部得到 ~5.3e-315 并 flush 成 **0**；
+新路径（`jdouble_from_hi_lo_mem`）全部正确。
+
+### 为什么能解释 4 个失败探针
+`dcallarg`(0.25)、`d2f`(-0.5)、`dstatic`(0)、`dinst`(0) 全部对上。`l2d` 通过是因为 `lIn` 是 **long** 字段（走 `long_at`，无此问题）。
+`dconst`/`dlocal`/`darray` 等仍错，说明 `double_at` 只是**其中一层**（常量来源层），不是全部 —— 但这一层先修，
+因为"所有静态/实例 double 字段初值都是 0"这一条本身就足以毁掉任何游戏。
+
+### 顺带核对（都是对的，不再是假设）
+- 解释器 `bc_impl_dload`/`dstore`/`dmul`/`bc_fast_getstatic` 的 double 处理**都是整字搬运、不换序**
+  （`ldr A_LOW,[obj+off]` / `ldr A_HIGH,[obj+off+4]`），与 JIT 的 `fldd/fstd` 一致。
+- 所以"解释器与 JIT 字序相反"的旧结论**确认是错的**（已在上一节更正）。
+- `Value::set_double`(`*(jdouble*)&_low`)、`set_registers(low,high)`、`fmdrr Dd,Rt,Rt2`、VFP 指令宏
+  `d = sd-s0; Fd = d>>1; D = d&1` 全部自洽。
+
+### 保持的既有改动
+- `double_at_native` 保留为 `double_at` 的直接转发（JIT 的 `ldc2_w` 用它，现在两者一致，少一层歧义）。
+- 上一轮的 loopgen 宿主桩保留（`loopgen_host_stubs.c` + cfg 两行），loopgen 现在能链接。
+
+### 下一步
+装 v04.60 跑 BioMain（14MB + JIT），看 `[m3g] jitfp`：预期 `dcallarg/d2f/dstatic/dinst` 由错转对。
+若仍有探针失败（很可能是 `dconst/dlocal/darray`），说明还有第二层，届时按同样方法从失败数值反推。
+
+## 2026-11-07 log196 分析（v04.60）：探针生效，但推翻了我上一轮的归因方向
+
+### 探针数据（三段，按模式归类）
+
+| 模式 | frames | total | drawMesh | xN | dbg | preDraw | inner | 未计时 |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| JIT (BioMain) | 20 | 412 | 307 | 1 | 3 | **237** | 246 | 61 |
+| JIT (BioMain) | 40 | 362 | 278 | 3 | 16 | **15** | 48 | **230** |
+| 解释器 (NFS) | 20 | 986 | 751 | 61 | 34 | **261** | 692 | 59 |
+
+### 结论一：`preDraw` 不是 JIT 特有的
+
+我上一轮猜测「`preDraw` 里那三个调试块在 JIT 下被放大」。数据否定了这个猜测：
+
+- JIT 第 1 条 `preDraw=237`，但同一轮第 2 条只有 **15**
+- **解释器轮 `preDraw=261`**，比 JIT 更大
+
+同一个函数区域在解释器下开销相当甚至更高，所以它**不是 JIT 慢的原因**，
+而是「第一次遇到某些 mesh 时的一次性工作」（首次构造 Appearance 相关结构、
+首次 `flipWinding` 缓存填充等）。第 1 条高、第 2 条低，正是**首次 vs 稳态**的差别。
+
+### 结论二：JIT 第 2 条的 230ms 未计时区**仍然无法用现有探针解释**
+
+第 2 条逐项：`decode=2 skin=8 shade=5 draw=2 uv=0 mvp=0 dbg=16 preDraw=15`
+合计 48ms，而 `drawMesh=278ms`。缺 230ms。
+
+排查过的可能性：
+- `NativeBridge.draw()` 本身 —— 被 `ptw`/`ptAdd(6)` 包住，计入 `draw=`，
+  而 `draw=2`（x4 次）非常小，**排除**；
+- `pos = new float[n*3]` 分配 —— 在 `ptd` 之内，计入 `decode=`，
+  `decode=2`，**排除**；
+- `Matrix4.mul` × 2 —— 计入 `mvp+state=`，为 0，**排除**；
+- `walk` 递归 —— `drawMesh` 的计时范围是 `ptdm`→`ptAdd(14)`，
+  精确包住 `drawMesh()` 调用，**排除遗漏**。
+
+### 结论三：更可能是**窗口被加载停顿污染**，不是渲染本身
+
+同一条里 `total=362` 而 **`gap=1089`**。`gap` 是「release→下次 bind」的游戏逻辑
+时间，它比整个渲染窗口大 3 倍。这说明这个 20-frame 窗口里混进了加载/暂停，
+per-frame 平均值（`ptMs[k]/PT_WIN`）被异常帧拉偏。
+
+**这轮数据不能用来说明稳态渲染性能。** 需要一段干净的、`gap` 小的窗口。
+
+### 探针本身的两个局限（重要）
+
+1. **`System.currentTimeMillis()` 精度 1ms**，且每帧每个 submesh 要调 2 次。
+   `dbg`/`preDraw` 这种切出 15-16ms 的段还能看，但切到 0-1ms 就无意义。
+2. **`ptMs[k]/PT_WIN` 是平均值**，一个 500ms 的异常帧会把 20 帧的平均抬高 25ms。
+   在 `gap` 很大的窗口里，这个偏差足以吞掉真实信号。
+
+### 下一步建议（顺序很重要）
+
+1. **先拿到干净窗口**：让游戏进到战斗/飞行稳态，`gap` 稳定在几十 ms，
+   再看 `dbg`/`preDraw`/未计时。现在这份数据的 gap=1089，不可用。
+2. **如果干净窗口下 JIT 的未计时仍 >150ms**，再加两个探针：
+   - `ptAdd(25)`：`pos == null` 分支结束处（首次顶点构建）
+   - 把 `ptAdd(23)`（`dbg`）拆成「Appearance getter」和「material 查找」两半
+3. **不要让探针本身成为开销**：如果要更细，应该用一次
+   `currentTimeMillis()` 在循环开始、循环结束各取一次，用
+   `drawMesh_total - sum(inner)` 反推，而不是加更多 `ptAdd` 调用。
+
+### 对上一轮判断的更正
+
+上一轮我说「`preDraw` 里那三个调试块在 JIT 下被放大，这是未计时区 15 倍的可能来源」。
+**这个判断错了**，解释器下 `preDraw` 更大。真正该怀疑的是「窗口污染」——
+`gap` 数据早在每份日志里，我应该在加探针之前先看它。
+
+### 教训
+
+1. **加探针之前先看窗口质量**（`gap` vs `total`）。否则测到的是加载停顿的均值。
+2. **per-frame 平均值对异常帧极敏感**。`ptMs/PT_WIN` 的设计在稳态下可用，
+   在加载窗口里会误导。应当同时输出最大值或丢弃异常帧。
+3. **对照组要同场景**。这次 JIT(BioMain) vs 解释器(NFS) 是两个不同游戏，
+   不能像 log193/195 那样直接比。
+
+## 2026-11-07 log196 第二次分析（v04.61）：**找到 4-7fps 的真根因 —— 堆 32MB 导致 JIT 被关**
+
+上一段（v04.60）的结论「`preDraw` 是被窗口污染」**对极品飞车这轮不成立**：
+`gap=733 < total=986`，窗口有效。真正的原因在 `crumb.log` 里，与渲染探针无关。
+
+### 决定性证据（log196 / v04.60，同一个 session 内两个 round）
+
+| | BioMain（round 0） | 极品飞车（round 0） |
+| --- | --- | --- |
+| 堆请求 | `15728640`（15 MiB） | `33554433`（32 MiB） |
+| 分配结果 | `BACKED BY VM-DOMAIN MEMORY ... JIT may run` | `outside the VM block range (1048576..16777216) -> malloc` |
+| `UseCompiler(post)` | **1** | **0** |
+| `compile-requests / produced-code` | **1025 / 831** | **0 / 0** |
+| JIT 自检 pass2/3 | 5/20（JIT 有 bug）| **20/20（正确）** |
+
+日志原文（极品飞车 round）：
+
+```
+round 0: jit cfg=0 -> policy=0
+vm UseCompiler(pre)=1 (jit policy=0)
+[heapmem] chunk0 needs 33554433 bytes (MiB-aligned 34603008);
+          outside the VM block range (1048576..16777216) -> malloc
+vm UseCompiler(post)=0 <- actual round mode
+jit: round 0 done: UseCompiler=0 compile-requests=0 produced-code=0
+```
+
+### 因果链
+
+1. `heap_mb` 未配置 → 平台默认 **32 MiB** 堆。
+2. Vita 的 VM-domain（可执行）块上限是 **16 MiB**，32 MiB 分配不到。
+3. 回退到普通 `malloc` → 堆**不可执行**。
+4. VM 自己把 `UseCompiler` 强制置 0（字节码没法变成可执行代码）。
+5. 极品飞车**纯解释器**跑 3D → `[PERF] fps=4.4 / 7.6`。
+
+代码注释里早已写明这一点（`vita_menu.c:2217`）：
+> `0 / absent = platform default (32 MiB), which does NOT fit a VM domain block; <=15 lets the heap be executable and the JIT usable.`
+
+### 修复（不需要改代码）
+
+`vita_menu.c` 的「Java 堆」档位是 `{ 0, 14, 12, 10, 8, 6 }`，**14MB 是能让 JIT 生效的最大档**：
+
+- `14 MB -> 14688256 -> rounds to 15728640 (15 MiB)  works`
+- `15 MB -> 15736832 -> rounds to 16777216 (16 MiB)  OVERFLOW`（log188 崩溃的由来，该档已移除）
+
+在 Vita 菜单里把「Java 堆」从 `默认(32MB)` 切到 **`14MB`**，重启游戏即可启用 JIT。
+log196 里极品飞车没有 OOM 记录，14MB 足够。
+
+### 更正上一轮（v04.60 段）的结论
+
+- 上一轮说「`preDraw=261` 是调试探针/JIT 放大」—— **错**，探针全部有界且已耗尽
+  （`ndc winding` 24 行 = 12×2，`gmesh` 16 行，都已打满上限）。
+- 上一轮说「窗口被加载停顿污染」—— 对 BioMain 成立（`gap=1089 > total=362`），
+  **对极品飞车不成立**（`gap=733 < total=986`）。
+- 真正该看的第一个数字是 `vm UseCompiler(post)`，不是任何渲染探针。
+
+### 教训
+
+1. **先看 `UseCompiler(post)` 和 `heapmem` 行，再看渲染性能**。解释器跑 3D
+   再怎么优化渲染器也到不了 30fps。
+2. **同一个 session 内不同 round 的条件不同**（堆大小、JIT 状态），不能横向比较。
+3. **代码注释里已经有答案时不要重新推导**：`vita_menu.c` 的 heap_mb 注释
+   完整记录了 14/15MB 的分界与 log188 的崩溃原因。
+
+### 本轮同时做的改动
+
+- `vita-port/src/vita_diag.c`：诊断 overlay `g_visible` 默认值 `1` → `0`。
+  log196 `[PERF] seg ... splash=6.05` 的 6.05ms 不是 splash（splash 已在 v04.51
+  修好），而是这个 overlay —— `vita_display.c` 把 `vita_splash_draw()` 和
+  `vita_diag_draw()` 一起计进了 `splash_us`。默认关掉回收 6ms/帧（130ms 帧的 4.6%），
+  `diag.cfg` 写 `on=1` 仍可打开。
+
+## 2026-11-07 更正：log196 的探针数据不可用——我的探针在 JIT 下自己成了开销
+
+### 我先承认两个明确错误
+
+**错误 1：slot 23 与 slot 21 区间重叠，我却把它们当成独立项相加。**
+
+```
+859  long ptm0 = ...
+870  long pta  = ...
+935  ptAdd(21, pta);      <- 区间 (870,935)
+942  ptAdd(23, ptm0);     <- 区间 (859,942)  **包含 (870,935)**
+```
+
+所以「dbg(23) + inner」这种加总是错的，我在 log196 第一轮分析里就是这么算的。
+`slot 23` 的注释还写着「dbg = 进入 submesh 到 ptAdd(21)」，与实现不符——实现是
+从 `ptm0` 开始，跨度更大。
+
+**错误 2：我把「无法归因的残差」解释成「窗口被加载帧污染」，这是推测不是证据。**
+
+`gap=1089` 确实说明窗口不干净，但我没有任何证据把 230ms 归给它。
+
+### 严格覆盖分析（用行号算，不靠印象）
+
+`drawMesh` 函数体 = 794..1219，各计时区间：
+
+| slot | 行范围 |
+| --- | --- |
+| 22 mvp | 842..846 |
+| 23 dbg（含 21） | 859..942 |
+| 3 decode | 954..958 |
+| 4 skin | 963..965 |
+| 12 uv | 971..973 |
+| 5 shade | 976..978 |
+| 13 setState | 983..989 |
+| 24 preDraw | **983..1211** |
+| 6 draw | 1205..1217 |
+
+**未被任何区间覆盖的代码**：
+```
+856..858  (循环变量 + ptm0 本身)
+942..953  (flipW/flipWinding)
+958..962  (applyMorph/applySkin 的 instanceof 判断)
+965..970  (uv 条件判断)
+973..975  (shade 条件判断)
+978..982  (ptm 赋值前)
+1217..1218
+```
+全是几行判断，**没有一处能吃下 230ms**。
+
+另外 **24 与 13、6 也重叠**（13 在 24 内，6 与 24 尾部重叠），所以
+`dbg + preDraw + inner` 从一开始就不能相加。
+
+### 真正的结论：探针在 JIT 下不可信
+
+`System.currentTimeMillis()` 是 **native 方法**（`Natives.cpp:758`
+`Java_java_lang_System_currentTimeMillis` → `Os::java_time_millis()`）。
+每调用一次都要做一次 Java→VM→native 的跨界切换。
+
+在 `drawMesh` 里，每个 submesh 现在有：
+- 8 个 `long xx = currentTimeMillis()`（842/859/870/954/963/971/976/983）
+- 另外 1205 行还有一个
+- 加 `ptAdd()` 内部再调一次 currentTimeMillis → 每个 ptAdd 也是一次跨界
+
+**JIT 把 Java 循环编译得很快之后，这些跨界调用的相对比重被放大。**
+`#2` 里 `drawMesh=278` 而所有内层项合计只有 48ms，缺口 230ms 完全可能来自
+「ptAdd/currentTimeMillis 自身的调用开销」（每个 submesh 约 16 次跨界，
+3 个 submesh × 20 帧 = 960 次；若每次 0.2ms 就是 192ms）。
+
+### 这是可验证的，且我之前就该想到
+
+对照证据：**同一份日志的解释器轮 `#3`，`drawMesh=751`、inner 合计 692、
+缺口只有 59ms，且 xN=61。** 61 个 submesh 只有 59ms 缺口 = 每个 submesh 约
+1ms 的计时开销；而 JIT 下 `#2` 的缺口是 230ms / 3 个 submesh = **每个 77ms**。
+
+**每个 submesh 的计时开销在 JIT 下是解释器下的 77 倍**——这只能是 native
+跨界调用在 JIT 编译的代码里被异常放大，不可能是真实渲染开销。
+
+### 下一步（不是加探针，是先修探针）
+
+1. **减少 currentTimeMillis 调用次数**：把「每 submesh 8 次」压到
+   「每帧 2 次」——只在 `drawMesh` 入口和出口各取一次，用
+   `drawMesh_total - sum(已计时项)` 反推。
+2. **或干脆在 JIT 下不做精细计时**：JIT 的性能问题用「有/无 JIT 的整帧时间」
+   对比就够（log193 vs log195 已有：同堆同游戏，46ms vs 274ms），
+   细分留给解释器下的测量。
+3. **确认这一点的方法**：写一个最小 MIDlet，循环调用
+   `System.currentTimeMillis()` 1000 次，分别在 `jit=0` 和 `jit=2` 下测总耗时。
+   如果 JIT 下慢几十倍，就证实了 native 跨界调用在 JIT 下有问题——
+   **那本身就是 JIT 必须修的核心缺陷**，比渲染计时重要得多。
+
+### 教训
+
+1. **加计时之前先确认计时器本身的成本。** 我加了 10 个计时点，却没算过
+   `System.currentTimeMillis()` 在 JIT 下要多少钱，结果探针污染了测量。
+2. **区间重叠的探针不能相加。** slot 21/23/13/24/6 的区间互相包含，
+   我在第一轮分析里直接相加，得出「未计时 230ms」这个不成立的数字。
+3. **解释器轮是天然的「探针开销基线」。** 同一份日志里 61 个 submesh 只
+   59ms 缺口，JIT 下 3 个 submesh 却 230ms 缺口——这个 77 倍的反差早就在
+   数据里，我该在给出结论前就看出来。
+
+## 2026-11-07 v04.62：贴图不对的两处实现缺口（NPOT + Texture2D.getBlending 从未被读）
+
+**上一轮的「堆/JIT」方向是错的，贴图与 JIT 无关。** 用户指正「贴图都不对」后，
+按截图逐像素分析推翻了原来的方向。
+
+### 证据：截图地面是「一个颜色」，不是「细节少」
+
+`debug/log/log196/shots/shot_20261107_230437.png`（极品飞车，`0.5 fps 1801ms`）
+在游戏区内取 16 个采样点，地面全部是 **RGB(132,130,99)**，逐像素完全一致。
+
+而同一 jar 里的 19 张 PNG 全部是 **colortype=3（调色板）** 且颜色丰富：
+`bd` 250x189 有 220 种颜色、`e`/`g` 240x320 各 240/223 种。
+**贴图有内容，所以丢失发生在我们这一侧，不在资源。**
+
+### 缺口一：19 张贴图里 18 张不是 2 的幂，却按 GL_REPEAT 上传
+
+`vita_gl3d_texture_create()` 原来把 PNG 原尺寸直接 `glTexImage2D`，
+并固定 `GL_TEXTURE_WRAP_S/T = GL_REPEAT`。
+
+GLES1 只在 **POT** 纹理上定义 REPEAT 采样；NPOT + REPEAT 是未定义行为，
+GPU 可以任意镜像/重复别处的 texel。
+
+实测该 jar 的 NPOT 尺寸：`123x88 51x323 96x106 250x189 78x50 136x16 83x44
+166x83 171x40 6x70 240x320 ...`（只有 `torpedoAdv/adv.png` 128x128 是 POT）。
+
+**修法（不用「UV 缩放」，那样会破坏平铺）**：把图像**平铺填满**到下一个 2 的幂，
+UV 一个都不改。这样对任意 (u,v)，含边缘双线性 tap 的环绕，采样结果与原 NPOT
+REPEAT 完全等价。UV 缩放 `u*w/pw` **不等价**：REPEAT 对 `(u+k)*w/pw` 和
+`u*w/pw` 的环绕点不同，平铺的模型会漂移。
+补齐失败（OOM）时才退回 `CLAMP_TO_EDGE` 并在 `texture_wrap()` 里锁定 clamp。
+
+### 缺口二：`Texture2D.getBlending()` / `getBlendColor()` 从未被 Renderer 读取
+
+`Texture2D` 的类注释自己写着「the rest of the state is validated and stored」。
+`Renderer` 只读 `image`、`imageFilter`、`wrapS/T`，**混合模式完全没读**。
+
+M3G 定义 5 种纹理与顶点色的合成：`FUNC_MODULATE / REPLACE / ADD / SUBTRACT / BLEND`。
+GLES1 的 texenv 默认是 MODULATE，所以只用 MODULATE 的场景**碰巧对**，
+其余全部被静默当成 MODULATE。
+
+`FUNC_REPLACE` 最危险：规范要求纹理**原样输出**，被 MODULATE 后会被光照色乘暗染，
+整片表面变成一个偏暗的固有色 —— 正是截图里地面 `(132,130,99)` 的形态。
+
+**修法**：`Renderer` 读 `t.getBlending()`，`texBlendCode()` 译成 3 bit
+打包进 `texHandle` 的 bit 19-21（16=nearest，17/18=wrap），
+`m3g_native.c` 解出后调新增的 `v3d_texture_env()`，
+`vita_gl3d_texture_env()` 落到 `glTexEnvi`：
+`MODULATE→GL_MODULATE`、`REPLACE→GL_REPLACE`、`ADD/SUBTRACT→GL_COMBINE`，
+每槽缓存避免重复 `glTexEnvi`。`FUNC_BLEND`（用到 blendColor）GLES1 fixed
+texenv 表达不了，保持 MODULATE（已在注释里写明这是已知缺口）。
+
+### 同时确认的排除项
+
+- `CompositingMode` 常量映射**是对的**：`ALPHA=64 ALPHA_ADD=65 MODULATE=66
+  MODULATE_X2=67 REPLACE=68`，C 侧 `set_state` 与之一致，`blend=68` 走 REPLACE
+  关混合正确。
+- `PT_ON = false`，所有 `ptAdd` 探针已被门控，`preDraw=261` **不是探针开销**。
+- `Appearance` 只支持 1 个纹理单元（`setTexture(i>0)` 抛异常），但 NFS 日志里
+  **没有触发**该异常，所以不是多纹理缺失。
+
+### 本轮新增探针（v04.62，用于下次确证地面 UV）
+
+`gmesh#N uv hasUv=? n=? du=? dv=? vbc=?`
+- `hasUv=0` → mesh 没有 TEXCOORD，走顶点色（那就是真的纯色填充）
+- `du==0 && dv==0` → UV 解出来了但每个顶点同值（一个 texel 拉伸）
+- `du>0 || dv>0` → UV 有变化，问题在采样侧（wrap / NPOT / 绑定）
+
+### 改的文件
+
+- `vita-port/src/vita_gl3d.c`：NPOT 平铺补齐 + `g_tex_env` 缓存 + `vita_gl3d_texture_env()`
+- `vita-port/src/vita_gl3d.h` / `vita_3d.h` / `vita_3d.c`：`v3d_texture_env()` 声明与分发
+- `jsr184/.../Renderer.java`：读 `getBlending()`、`texBlendCode()`、UV 范围探针
+- `jsr184/src/share/native/m3g_native.c`：解 bit 19-21，调 `v3d_texture_env()`
+- `vita-port/CMakeLists.txt`：删掉第 189-190 行两行 release-note 注释（构建守卫拦截）
+- `vita-port/build.sh`：修 awk 守卫（`/*` 风格文字被 awk 当正则导致语法错误）
+
+**验证**：`ROMImage` 强制重生成（607523 B = 健康大小），
+`bash build.sh` → `Build successful`，FP 闸门全绿。**未在真机运行。**
+
+## 2026-11-07 v04.62：独立的 JIT native 调用基准 `NativeCallTest.jar`
+
+### 为什么需要它
+
+log196 的分析里我犯了一个方法错误：加了 8 个 `System.currentTimeMillis()`
+计时点进 `Renderer.drawMesh` 的热循环，然后拿这些数字去归因。但
+`currentTimeMillis()` 是 **native 方法**（`Natives.cpp:758`
+`Java_java_lang_System_currentTimeMillis` → `Os::java_time_millis()`），
+每次调用都是一次 Java→VM→native 跨界切换。
+
+**对照数据（同一份 log196）**：
+
+| 轮次 | submesh 数 | drawMesh | 已计时合计 | 缺口 | 每 submesh 缺口 |
+| --- | --- | --- | --- | --- | --- |
+| 解释器 | **61** | 751 | 692 | **59ms** | **~1ms** |
+| JIT | **3** | 278 | 48 | **230ms** | **~77ms** |
+
+每个 submesh 的计时开销，JIT 下是解释器下的 **77 倍**。这不可能是渲染开销，
+只能是 native 跨界调用在 JIT 编译的代码里被异常放大。
+
+如果这一点成立，它比「渲染慢」严重得多：所有在循环里调用 native 的 MIDlet
+（RMS 读写、音频 handle、图形 handle、`System.currentTimeMillis`）都会中招。
+
+### 做了什么
+
+新增 `vita-port/midlets/NativeCallTest.java`，测 6 个形状相同的循环
+（每项 N = 200000 次，先 warm-up 2000 次让 JIT 有机会编译，再 sleep 300ms）：
+
+| case | 循环体 | 目的 |
+| --- | --- | --- |
+| 1 `loop` | `s += i` | 循环本身基线 |
+| 2 `ctm` | `s += System.currentTimeMillis()` | **native 调用成本** |
+| 3 `staticcall` | `s += absInt(i)` | 纯 Java 静态调用 |
+| 4 `helperNative` | `s += nativeViaHelper()` | 多一层 Java 帧再调 native（= `ptAdd` 的形状） |
+| 5 `arrayAcc` | `addTo(3,i)` + 读 `acc[3]` | 静态 long[] 累加（= `ptMs[k] +=` 的形状） |
+| 6 `ptAddLike` | `ptAddLike(5,i)` + 读 | **完全复刻 `Renderer.ptAdd` 的函数体** |
+
+全部只用整数/数组，**不碰浮点**——ARM JIT 的 double/float 是另一个未结问题
+（log191），不能让两者混在一起。
+
+输出一行固定格式到 stdout（`vm_output.log`）：
+
+```
+NATIVE n=200000 loop=.. ctm=.. staticcall=.. helperNative=.. arrayAcc=.. ptAddLike=.. chk=..
+```
+
+### 打包：独立 jar，不是塞进 Hello.jar
+
+`Hello.jar` 里有 5 个 MIDlet，通过菜单启动会让日志混入其他东西。
+JIT vs 解释器对比要求**同一个类、同一份字节码、只有 UseCompiler 不同**，
+所以单独一个 jar：
+
+- `vita-port/midlets/NativeCallTest.MF`（只有 `MIDlet-1: NativeCall, , NativeCallTest`）
+- `build_jar.sh` 新增一段，编译 → preverify → `jar cfm` → **同样的 non-streamed
+  normalize**（phoneME 的 JarFileParser 从 central directory 重算偏移，
+  对 streamed local header 不稳，v01.15/01.16 有 8 字节差异就全类
+  ClassNotFoundException 的先例）
+- `CMakeLists.txt` 加 `NATIVECALL_JAR` 并 `FILE ... data/J2ME00001/NativeCallTest.jar`
+
+产物验证：`NativeCallTest.jar` 2305 字节，只含 `MANIFEST.MF` + `NativeCallTest.class`；
+VPK 里两个 jar 都在（`data/J2ME00001/Hello.jar`、`data/J2ME00001/NativeCallTest.jar`）。
+
+### 怎么跑（用户操作）
+
+`ux0:/data/J2ME00001/launch.cfg`：
+
+```
+ux0:/data/J2ME00001/NativeCallTest.jar
+NativeCallTest
+portrait
+jit=0          <- 第一次：解释器基线
+```
+
+再改成 `jit=2` 跑第二次。两次的 `NATIVE` 行对比：
+
+- `ctm` 与 `loop` 之差 = 每次 native 调用的成本
+- **如果 jit=2 的 `ctm/loop` 比值远大于 jit=0** → 确认 native 跨界在 JIT 下有问题
+- **如果两者接近** → 我的「77 倍」推断错了，要回去另找原因
+
+### 顺带发现的两个工程问题
+
+1. **`build.sh` 的 CMake 版本守卫真的生效了**，而且拦住我：
+   `ERROR: CMakeLists.txt has 1 set(VITA_VERSION) and 2 comment lines after the
+   last one.` 我把两行说明写在了 `set()` 之后。挪到前面即通过。
+   **这个守卫是有用的，不要绕过它。**
+2. **并发构建会互相踩**。第一次 `./build.sh` 因
+   `cp: cannot stat .../Orientation.class` 失败，但那个文件在
+   `nokia_classes/raw/` 和 `preverified/` 里都确实存在；重跑一次即
+   `exit=0`。判断依据：**文件存在却报 cannot stat = 另一个进程正在重写该目录**。
+
+### 教训
+
+1. **给热路径加计时之前，先测计时器本身的价格。** 我加了 8 个 native 计时点进
+   渲染循环，结果探针成了主导开销，测出来的东西不能用。
+2. **解释器轮次是探针开销的天然基线。** 61 submesh/59ms vs 3 submesh/230ms
+   这个反差早就在数据里，我在给出「未计时 230ms」的结论前就该看到。
+3. **要分离两个变量就做专用最小的测试。** 而不是在一个本来就很慢的游戏里
+   加 8 个计时点然后试图反推。
+
+## 2026-11-07 log197：NativeCallTest 实测结果——native 调用 57us，与 JIT 无关
+
+### 数据（唯一一次运行：v04.62，`jit policy=2`，heap_mb=14，JIT 已开）
+
+```
+NATIVE n=200000 loop=54 ctm=11399 staticcall=78 helperNative=11252 arrayAcc=174 ptAddLike=11228 chk=13223232
+```
+
+| case | 总 ms | 每次 us | 相对 loop |
+| --- | --- | --- | --- |
+| `loop`（空循环） | 54 | 0.27 | 1x |
+| `staticcall`（纯 Java 静态调用） | 78 | 0.39 | 1x |
+| `arrayAcc`（静态 long[] 累加） | 174 | 0.87 | 3x |
+| **`ctm`（`System.currentTimeMillis()`）** | **11399** | **57.0** | **211x** |
+| `helperNative`（多一层 Java 帧再调 native） | 11252 | 56.3 | 208x |
+| `ptAddLike`（完全复刻 `Renderer.ptAdd`） | 11228 | 56.1 | 208x |
+
+该轮完整跑完（三项合计 33.9 秒），数据有效。
+
+### 关键结论 1：native 调用 = 57us，这是**固有问题**，不是 JIT 缺陷
+
+用 log196 的**解释器轮**独立反推同一个数字：
+
+```
+log196 解释器轮：drawMesh 缺口 59ms / 61 submesh = 0.97 ms/submesh
+                 / 17 次 currentTimeMillis = 56.89 us/次
+NativeCallTest 实测（JIT 轮）                       = 56.73 us/次
+```
+
+**两个独立测量、不同模式、不同日志，得出同一个数（56.7 vs 56.9 us）。**
+
+所以：
+- native 调用在这台设备上就是 **~57 微秒**；
+- **JIT 与解释器没有区别**（56.73 JIT vs 56.89 解释器，差 0.3%）；
+- 我上一轮写的「JIT 下 native 跨界被放大 77 倍」**是错的，撤回**。
+
+57us 从哪来：ARM 333 MHz + 每次 KNI 调用要做 VM 状态保存/恢复、参数封送、
+可能还有 cache 操作。这个数字本身合理。
+
+### 关键结论 2：log196 那 230ms 仍然没有解释
+
+用实测的 57us 反推 log196 JIT 轮：
+
+```
+17 次调用 × 56.73us = 0.96 ms/submesh
+3 submesh           = 2.9 ms/帧
+实测缺口            = 230 ms/帧
+************************************
+差额                = 227 ms/帧  ← 必须另有来源
+```
+
+**计时探针只占 2.9ms，不是 230ms 的来源。** 那么 log196 那条
+`drawMesh=278 / 已计时 48 / 缺口 230` 里的 227ms 究竟是什么，现在**完全未知**。
+
+可能性（都需要新证据，不能再猜）：
+1. `drawMesh` 之外、`ptAdd(14)` 之内的代码 —— 但 14 是紧包 `drawMesh()` 调用的；
+2. `ptMs[14]` 累计时把别的耗时算进去了（例如 `walk()` 递归里嵌套的 mesh）；
+3. 那 20 帧窗口里有一帧极慢（`gap=1089` 已显示窗口不干净），平均值被拉高；
+4. `ptN[14]/PT_WIN` = 3 是**平均值**，如果某帧有 61 个 submesh、其他帧为 0，
+   则「每 submesh」这个分母是错的。
+
+**第 4 点最可疑**：`drawMesh=278(x3)` 的 `x3` 是 `ptN[14]/PT_WIN` 取整，
+而 `ptMs[14]/PT_WIN` 也是平均。如果窗口里分布极不均匀，这两个平均值组合
+出来的「每 submesh」没有意义。
+
+### 这个结果对 JIT 问题意味着什么
+
+1. **计时器不能用在这台设备上做细粒度分析。** 每次 57us，一个 submesh 十几
+   次调用就是 1ms，61 个 submesh 就是 61ms —— 与被测代码同量级。
+   log196 的解释器轮 `drawMesh=751ms` 里，光计时就占 **61 × 0.96 ≈ 59ms**，
+   而这正好等于该轮的「缺口 59ms」。**解释器轮的缺口完全是计时开销。**
+2. **JIT 的真实收益要用整帧时间测，不能用 ptime。** 已知的整帧对比
+   （log193 同堆同游戏：解释器 46ms vs JIT 274ms 的 drawMesh）里，
+   解释器那 46ms 也包含了 17×N 次计时开销，同样不可信。
+3. **要得到 JIT 的真实速度，必须先把 ptime 探针从热路径移走**（改成
+   `static final boolean PT_OFF = true` 让 javac 整块删除），或者用一个
+   不依赖 native 时钟的计数方式。
+
+### 下一步（正确的顺序）
+
+1. **先把 ptime 探针做成编译期开关**（`static final boolean`），默认关闭。
+   这样测出的 drawMesh 是干净的，JIT vs 解释器的整帧对比才有意义。
+2. 在干净数据上再决定是否继续调 JIT。
+3. **不要再在热路径里加 `currentTimeMillis()`** —— 57us × 每帧几十次 = 每帧
+   几毫秒的假开销，会污染任何结论。
+
+### 教训
+
+1. **两个独立测量得出同一个数，才算证实。** 这次 log196 解释器轮
+   （56.89us）与 NativeCallTest（56.73us）互证，才敢说「57us 是固有问题」。
+   上一轮我只拿 JIT 轮缺口除以 submesh 数就得出「77 倍」，是单点外推。
+2. **「缺口」不等于「未计时的真实工作」。** log196 解释器轮的 59ms 缺口
+   全部是探针自己，JIT 轮的 230ms 缺口则不是 —— 同样是「缺口」，含义完全不同。
+3. **测试用例要能自证。** `staticcall=78ms` 和 `loop=54ms` 几乎相同，
+   说明纯 Java 调用很便宜、基线可信；`arrayAcc=174ms` 是 3 倍，符合数组访问
+   的预期。这些内部一致性检查让 11399ms 那个异常值可信。
+
+## 2026-11-07 v04.63：log197 卡死是我 v04.61 引入的回归 —— ROM double 字序被翻反了
+
+用户说「之前这里是不会卡住的」，这是**回归**，不是新问题。查下来是我上一轮的改动造成的。
+
+### 决定性证据：解释器就已经算错
+
+| | log196 (v04.60) | log197 (v04.62) |
+| --- | --- | --- |
+| `jitfp pass1(interp)` | **ok=20/20** | **ok=0/20** |
+| 具体 | — | `dconst=0` `i2d=0` `d2i=2147483647` `sqrt=0` `cos0=0` |
+| BioMain 进度 | `UseCompiler(post)=1`，跑完 | 无 `UseCompiler(post)`，**第 3 帧就停** |
+
+`pass1` 是 **JIT 尚未介入的纯解释器阶段**，它失败就排除了 JIT —— 是 ROM 里的
+double 常量本身坏了。
+
+### 根因：ROM 生成参数与 `double_at` 读法不匹配
+
+我 v04.61 在 `phoneme-midp/build_vita_arm/vita_overlay_rules.mk`（**该文件由
+`build_vita.sh` 生成，原本只有 `vita_stubs.o` 一条规则**）里手工加了一条
+`ROMImage.o` 规则，把 `-DMSW_FIRST_FOR_DOUBLE=1` 改成 `=0`。
+
+`ROMImage.hpp` 里 `ROM_DOUBLE` 的展开：
+```c
+#if MSW_FIRST_FOR_DOUBLE
+#define ROM_DOUBLE(msw, lsw) msw, lsw
+#else
+#define ROM_DOUBLE(msw, lsw) lsw, msw
+#endif
+```
+
+`=0` 让每个 double 在目标内存里字节反序。**objdump 实测 `ROMImage.o`**：
+Math.PI（`0x400921fb54442d18`）存成了 `fb 21 09 40 18 2d 44 54`（反序）。
+
+### 正确的组合（宿主机实测，不是推理）
+
+ROM 里 Math.PI 的两个 int32 是 `w0=0x400921fb`（msw）、`w1=0x54442d18`（lsw）。
+在 32 位小端 union 上：
+
+| 读法 | 结果 |
+| --- | --- |
+| `jdouble_from_msw_lsw(w0,w1)` → `words[0]=msw` | **8.619e+97 错** |
+| `jdouble_from_hi_lo_mem(w0,w1)` → `words[1]=msw` | **3.1415926535897931 正确** |
+
+**所以 `ConstantPool::double_at()` 必须用 `jdouble_from_hi_lo_mem`。**
+HEAD 里它用的是 `msw_lsw`（错），这就是为什么之前 `preDraw` 那些数字一直怪。
+
+### 三处必须一起改（这轮做对了两处）
+
+1. `phoneme-midp/build_vita_arm/vita_overlay_rules.mk` / `build_vita.sh`：
+   **删掉我加的 ROMImage.o 规则**，恢复上游 `MIDP.gmk` 的 `-DMSW_FIRST_FOR_DOUBLE=1`。
+   `build_vita.sh` 里留了长注释警告后来者不要再加。
+2. `phoneme-cldc/src/vm/share/handles/ConstantPool.hpp`：
+   `double_at()` 改为 `jdouble_from_hi_lo_mem`；`double_at_native()` 委托给它，
+   两者统一（`Method::iterate_push_constant_2` 走同一条）。
+3. `InstanceClass.cpp:1040` 用 `cp().double_at(...)` 做静态字段初始化 —— 自动受益；
+   `JitSelfTest` 的 `static double dIn1 = 3.0` 正是这条路径。
+
+### 与上一轮结论的关系
+
+- 上一轮（v04.62）的 **NPOT 平铺 + `Texture2D.getBlending()`** 改动**是对的**，
+  并且确实生效：log197 里极品飞车从 `0.5 fps / 贴图全错` 变成
+  **`19.9 fps / 天空、大楼、铁丝网、路面纹理都正常`**（有截图为证）。
+- 但同一版把 ROM double 字序搞反，导致 BioMain 这套用大量三角函数的 3D 游戏
+  直接算出 NaN 冻结。
+- **教训**：一个版本里不要同时改「渲染路径」和「数据格式」。这次两个改动
+  混在一起，导致"贴图好了但另一个游戏卡了"，很难归因。
+
+### 排查过程中排除的
+
+- `[WD] HANG` **没有出现** —— log197 不是死锁，是 `vm=WAITING wait=event`，
+  线程活着但算错了数据。`[WD-STALL]` 93 次全是 IO 等待（`lastop=io_write`）。
+- `[rms] salvage (bad signature)` 在 log195/196 也有（44/30 次），不是新问题。
+- `[APPEXC] ArrayIndexOutOfBoundsException` 在极品飞车轮，且之后正常切到
+  NativeCallTest，不是卡死原因。
+
+### 验证
+
+`ROMImage` 强制重建 → `double_at` 改 `hi_lo_mem` → `rebuild_vm.sh` 打包 22 个
+member → `bash build.sh` **Build successful**，FP 闸门全绿。
+宿主机 `fpchk.c` 用 ROM 真实字节确认 `hi_lo_mem` 得 3.1415926535897931。
+
+**未在真机运行。** 下次跑请看 `[m3g] jitfp pass1(interp)` 是否为 `ok=20/20`。
+
+## 2026-11-07 v04.63：ptime 探针改成编译期可消除（`PT_ON` 变 final）
+
+### 问题
+
+`Renderer` 里的 ptime 探针此前已有一个 `PT_ON` 开关，但它是
+`static boolean PT_ON = false;` —— **不是 final**。javac 不能对非 final 字段做常量
+折叠，所以：
+
+- 每个调用点仍会发出 `PT_ON ? System.currentTimeMillis() : 0L` 的分支；
+- `ptAdd()` 仍是真实调用；
+- 17 个调用点 × 8 次 `currentTimeMillis` 的开销**全都还在**。
+
+注释里写的「one static boolean test when off」和「defaults.cfg m3gtime=1」都是
+不成立的：`grep -rn 'PT_ON\s*='` 显示**没有任何代码设置它**，它恒为 false，
+但因为非 final，编译器无法据此消除任何东西。
+
+### 依据（log197 的 NativeCallTest）
+
+```
+NATIVE n=200000 loop=54 ctm=11399 staticcall=78 helperNative=11252 arrayAcc=174 ptAddLike=11228
+```
+
+- `ctm` = 57.0 us/次（`currentTimeMillis`）
+- `staticcall` = 0.39 us/次（纯 Java 静态调用）→ **211 倍**
+- 用 log196 解释器轮独立反推：59ms / 61 submesh / 17 次 = **56.89 us** → 与实测吻合
+
+所以每个 submesh 8 次读取 = 456 us；61 submesh 一帧 = **28 ms 纯计时开销**。
+log196 解释器轮那个「59ms 缺口」正好等于 61×17×57us，**缺口就是探针自己**。
+
+### 改动
+
+1. **`PT_ON` 改为 `static final boolean PT_ON = false;`**，并在注释里写明：
+   - 为什么必须 final（非 final 无法折叠）；
+   - **故意不提供运行时开关** —— 运行期开关会把分支放回每个调用点，
+     正是要消除的东西。测量是**另一次构建**，不是配置项。
+2. **13 个调用点**从 `ptAdd(k, t)` 改成 `if (PT_ON) ptAdd(k, t);`
+   （脚本批量替换，只匹配独立成行的调用，不动注释与定义）。
+
+### 验证（javap 字节码，不是看源码）
+
+| 指标 | 改前 | 改后 |
+| --- | --- | --- |
+| `ptAdd()` 方法体 | 完整计时逻辑 | **`0: return`** |
+| `drawMesh` 内 `ptAdd` 调用 | 10 | **0** |
+| `walk` 内 `ptAdd` 调用 | 2 | **0** |
+| 全类 `currentTimeMillis` | 18 | **3**（都在非热路径） |
+| class 大小（同 javac 选项） | 34426 | **28234**（−6.2 KB） |
+
+产物里的 `classes.zip` / `midp_system.jar` 均验证：
+`ptAdd` 方法体 = `0: return`，`drawMesh` 内 `ptAdd` = 0。
+（产物 class 42625 字节比手工编译的 28234 大，是 `build_vita.sh` 带调试信息所致，
+字节码内容一致。）
+
+### 现在可以做什么
+
+JIT vs 解释器的对比终于干净了：
+
+```
+launch.cfg  jit=0   跑一次 BioMain，记录整帧时间
+launch.cfg  jit=2   再跑一次
+```
+
+`ptime` 行现在**不再出现**（`ptReport()` 在 `PT_ON` 为 false 时直接返回，
+且 `Graphics3D` 的调用也被折叠），所以要用**别的方式**看帧时间。
+目前可用的是：
+- `perf.log` 里的 `prepare=` 等数值；
+- 玩家能直接感知的流畅度 / 抓图对比；
+- **建议**：在 `vita-port` 的 `vita_diag.c` 浮层里已有 `cpu ms`，那是 C 侧
+  `sceKernelGetProcessTimeWide` 取的，每次一帧一次，不受探针污染 —— 用它。
+
+### 需要测量的旧结论（现在才可信）
+
+以下都是我在探针污染期内得出的，**必须在干净构建上重测**：
+
+1. 「JIT 让 drawMesh 从 46ms 涨到 274ms」—— 两边都含探针，且 submesh 数不同，
+   探针占比完全不同，**这个对比无效**；
+2. 「log196 JIT 未计时 230ms」—— 已证明探针只占 2.9ms，剩下 227ms 来源未知；
+3. 「log193 解释器 46ms」—— 其中约 59ms 是探针（>100%，说明该轮 submesh 数与
+   估算不同），同样无效。
+
+### 教训
+
+1. **「已有关掉就能消除」是错觉，`static boolean` 不是编译期常量。**
+   必须是 `static final` + 字面量，javac 才会整块删除。
+2. **验证要看字节码，不要看源码意图。** `javap -c` 里
+   `static void ptAdd(int, long) { 0: return }` 是唯一可信的证据。
+3. **不要提供运行期开关来解决性能问题。** 分支本身就是要消除的开销；
+   测量应该是独立构建。
+
+## 2026-11-07 v04.63：**v04.61 的 ROM 常量改动方向错了，已回滚**；顺带修好 6 个只在 `clean` 全量重建时才暴露的构建缺陷
+
+**产物**：`vita-port/build/cmake/midp_vita.vpk`（v04.63），FP 闸门全绿
+（calibration 0 错、mathfull 42/42、bitsnat 42/42、d2ihf 50/50）。**未在真机运行。**
+
+### 结论一：v04.60 + v04.61 是**一对错误的方向**，必须一起回滚
+
+log197（v04.62）的决定性证据是 **`jitfp pass1(interp): ok=0/20`** —— pass1 在任何 JIT
+编译之前运行，纯解释器路径，**从 20/20 掉到 0/20**（`dconst=0`、`i2d=0`、`d2i=2147483647`、
+`dstatic=0`）。之前 pass2/pass3 的 5/20 至少解释器是对的，这次连基线都没了。
+
+原因：`MSW_FIRST_FOR_DOUBLE`、`ROM_DOUBLE()` 的展开、`ConstantPool::double_at()` 是
+**一整套约定，只有三者一致才成立**。上游这套（全部 MSW-first）是自洽的：
+
+| 环节 | 上游行为 | 结果 |
+| --- | --- | --- |
+| `ROMImage.o` 编译 | `-DMSW_FIRST_FOR_DOUBLE=1` | `ROM_DOUBLE(msw, lsw)` → `msw, lsw` |
+| 小端 ARM 内存里 | —— | 字节被反过来（Math.PI → `fb 21 09 40 18 2d 44 54`） |
+| `ConstantPool::double_at()` | `jdouble_from_msw_lsw()`，即 `words[0]=msw` | 按同样的"反"约定读回 → **值正确** |
+
+v04.61 只改了中间那一环（`ROMImage.o` 用 `=0`），前后两环没动，于是三方不一致，
+解释器读到的每个 double 常量都是错的。v04.60 的 `double_at` 改成内存序是同一错误的另一半。
+
+**已回滚**：`build_vita.sh` 里的 `ROMImage.o` 覆盖规则删除（只留一段 24 行注释说明为什么
+不能再加回去）；`ConstantPool::double_at()` 恢复 `jdouble_from_msw_lsw()`。
+
+**唯一保留的正面改动**：`double_at_native()` 现在直接转发 `double_at()`。HEAD 里它是
+`jdouble_from_hi_lo_mem()`（内存序），而 `double_at()` 是 MSW 序——**两者读同一对槽位却互相
+矛盾**，其中必有一个错。按槽位实际布局（slot0 = 高字，由 class 文件解析器、解释器 `ldc2_w`
+和 romgen 共同决定），HEAD 的 `double_at_native` 是错的那个。
+
+### 结论二：`MSW_FIRST_FOR_DOUBLE` 不影响解释器的 double 内存/栈布局（重要负面结论）
+
+用 `=true` 和 `=false` 各生成一份 `Interpreter_arm.s`，**两文件逐字节相同**（diff 0 行）。
+读汇编确认：`bc_dload` = `ldr r0,[r4,#-4]` / `ldr r2,[r4]` / `str r2,[r6,#-4]!`，
+`dstore`/`dmul` 同理，`bc_fast_getstatic` 的 T_DOUBLE 分支 =
+`ldr A_LOW,[obj+off]` / `ldr A_HIGH,[obj+off+4]`——**全是整字拷贝，没有交换**。
+
+该宏真正影响的只有 `TemplateTable_arm.cpp:352`（`bc_dconst`）和 `:982`（`bc_dneg`）
+两处的 `msw_from_double_pair`/`lsw_from_double_pair`——那是**寄存器对记账**，不是内存布局。
+
+所以"JIT 和解释器的 double 内存字节序相反"这个说法是**过度归因**，已更正。
+也因此，"方案 B：改宏 + 重新生成解释器"这条路**走不通**——重新生成出来的 `.s` 不会变。
+
+### 结论三：`rebuild_vm.sh clean` 会暴露 6 个一直被"冻结产物"掩盖的构建缺陷
+
+`clean` 删掉 `target/` 后，全量重编第一次走到这些路径。逐个修好，都是**永久收益**：
+
+1. **`loopgen` 链接缺 host 符号**（`fast_memclear`、`shared_entry`、
+   `current_thread_to_primordial(_fast)`、`crumb_printf`、`vita_splash_*`）。
+   v04.59 新增的 `src/vm/os/vita/loopgen_host_stubs.c` 提供它们，但**两处都不对**：
+   - 文件名是 `.c`，而 `jvm.make` 的 `VPATH_PATTERNS = %.cpp %.hpp ...` **不含 `%.c`**，
+     `src/vm/os/vita` 也不在 vpath 里（那里只有 `os/$(os_family)` = `linux`）→
+     改为 `.cpp`，并在 cfg 的 LoopGen 分支加显式规则。
+   - `Obj_Files += ...` **无效**：`Obj_Files` 会被 `-include $(GEN_DIR)/Dependencies`
+     里的 `Obj_Files = `（空）覆盖。这不是"追加时机"问题，是这变量本身不可追加。
+   - 结论：LoopGen 用 cfg 里的规则 + `Obj_Files`（在 Dependencies 之前生效）可以，
+     Target 侧一律用 `EXE_OBJS +=`（jvm.make 只 `+=` 它，不会被 Dependencies 重置）。
+
+2. **`OBJ_SUFFIX` / `BUILD_C_TARGET` 在 cfg 里都是空的**。cfg 在
+   `include jvm.make` **之前**被 include：
+   - `BUILD_C_TARGET` 还没 `define` → recipe 展开成空，规则静默不干活；
+   - `OBJ_SUFFIX = $(OBJ_SUFFIX_$(compiler))`，而 `compiler` 由 jvm.make 设置 →
+     展开成空 → 规则变成裸 `%:`，永远不匹配。
+   两者都必须写字面值（`VITA_HOST_OBJ_SUFFIX = .o` + 直接写 `$(CPP) ...`）。
+
+3. **`ASM_FLAGS` 里的 `--32` 会漏到 Vita 汇编步骤**。它本是 host 32 位汇编选项，
+   加在 LoopGen/RomGen 分支的共享变量上；同阶段又要汇编 `Interpreter_arm.s`，
+   vitasdk 的 `as` 报 `unrecognized option '--32'`。改为 filter-out。
+
+4. **`as` 需要 `-mcpu` 才会编 VFP 指令**。`fmxr fpscr,r12`（`jvm_set_vfp_fast_mode`
+   生成）报 `selected processor does not support`，即使命令行有 `-mfpu=vfpv3`。
+   gcc 一直会替 `as` 传 `-mcpu`，所以**编译同样的指令从没失败过**——只有裸调用 `as`
+   才暴露。Target 的 `ASM_FLAGS` 补 `-mcpu=cortex-a9`。
+
+5. **`Interpreter_arm.s` 本身无法用当前工具链汇编**。loopgen 生成的是 VFPv2 语法
+   （`fmsr`/`fmrs`/`fldmfds`/`fstmfds`），VFPv3 已废弃这些助记符，`as` 全部拒绝。
+   **这正是 `Interpreter_arm.o` 必须"冻结"的根本原因**，不是历史遗留的偷懒。
+   `pack_lib` 本来就设计成从 `libcldc_vm.a.bak` 提取该成员（`.bak` 在 clean 时保留），
+   所以正确处理是：target 阶段不要重新汇编它。clean 后从 `.bak` 提取一份放进
+   `target/release/` 并把时间戳设超前，即可绕过。
+
+6. **`release` 目标还要链一个独立的 `cldc_vm_r` 可执行文件**，它的 `OsMemory.o` 等
+   引用 `crumb_printf`/splash（只有 vita-port 实现）。给它 `EXE_OBJS` 加 stub 即可。
+   但要注意 **target 侧 stub 不能再定义那 4 个 ARM 标签**（`fast_memclear` 等）——
+   `Interpreter_arm.o` 里已经真正定义了，会 `multiple definition`。用 `#if !defined(VITA)`
+   把那段隔开。
+
+   而且 **stub 绝不能进交付库**：它的 `crumb_printf` 是空实现，`OsMemory.o` 又引用该符号，
+   归档成员一旦被拉入就会**顶掉 vita-port 的真实实现**，`crumb.log` 会静默失效。
+   已加入 `rebuild_vm.sh` 的 `EXCLUDE`，并额外加了一段幂等清理——因为 `ar r`
+   只增不删，光加 `EXCLUDE` 不够，旧成员会通过 `$L.bak` 一代代传下去。
+
+### 顺带修的两个误报 / 丢失
+
+- **`rebuild_vm.sh` 的 C-解释器泄漏检查误报**。原写法 `grep -cE "g_jpc|g_jsp|
+  interpreter_dispatch_table"` 会匹配到函数名 `JVMInterpreterGenerator::
+  generate_interpreter_dispatch_table`（`T` 符号，合法），全量重建后必然命中。
+  改为 `awk '$3 ~ /^(...)$/'` 只比对裸符号名。
+- **`build_vita.sh` 丢了 `cd "$SCRIPT_DIR"`**（我最初用脚本删除 v04.61 那段时连带删掉了）。
+  后面 `$(pwd)/src/tool`、`$(pwd)/build/vita_arm/pcsl` 都依赖它，已恢复。
+
+### 教训
+
+1. **一个宏承担两种含义，是这一整族 bug 的根源。** `MSW_FIRST_FOR_DOUBLE` 同时是
+   "链接自检标记"和"内存字序"，改动任一处都无法从编译结果看出来。
+2. **FP 闸门不覆盖 JIT 生成的代码，也不覆盖 ROM 常量。** 闸门全绿 ≠ double 正确。
+3. **模型的 ABORT / 步数上限不是"通过"**。永远拿已知正常的旧 ELF 做对照。
+4. **从失败的"值"反推，不要从架构理论反推。** 本轮两次大方向错误都源于"听起来合理"。
+5. **`clean` 全量重建是唯一能验证构建脚本本身的方式。** 增量构建会让上面 6 个缺陷一直隐身。
+
+## 2026-11-08 v04.63 补：极品飞车 log197 卡住的**直接**原因 —— `Float.toString` 在日志里崩
+
+上一条把 log197 归因到「ROM double 字序」，那确实是个真 bug（`jitfp pass1 ok=0/20`），
+但它不是**极品飞车卡住**的直接原因。用户明确指出他测的是极品飞车，不是 BioMain，
+回看极品飞车轮拿到了真正的一手证据。
+
+### 证据：`render()` 整调用被一个日志字符串打断
+
+log197 极品飞车轮（`vm_output.log` 第 1-67 行）在 `camMode=inv nativeSkin=true`
+之后、本该打印 `cam xform eye=...` 的地方直接抛：
+
+```
+[APPEXC] java.lang.ArrayIndexOutOfBoundsException:   0
+ - java.lang.Float.toString(), bci=5
+ - java.lang.String.valueOf(), bci=1
+ - java.lang.StringBuffer.append(), bci=2
+ - javax.microedition.m3g.Renderer..unknown.(), bci=467   <- 就是这一行
+ - javax.microedition.m3g.Renderer..unknown.(), bci=82    <- walk()
+ - javax.microedition.m3g.Graphics3D.render(), bci=6
+ - ab.a() -> ai.a() -> z.a() -> h.b() -> h.a() -> ai.a() -> ab.paint()
+ - javax.microedition.lcdui.Display..unknown.() -> EventQueue.run()
+```
+
+**调用链一路穿到 `EventQueue.run()`**，即 `Graphics3D.render()` 整个被异常终止，
+画面停在加载帧 —— 这就是「卡住」，而不是慢。
+
+对照 log196（v04.60，同一个游戏正常跑）同位置是：
+
+```
+[m3g] cam xform eye=-3.665405,2.0000002,5.5573735 m00=0.8347792 ...
+[m3g] gcam#1 f=1 vp=240x320 ...
+[m3g] render releases=1 ... calls=2 frames=2 (+draws=0) ... nodes=6 sprites=2
+```
+
+log197 里这一行**完全缺失**，紧接着就抛异常。
+
+### 根因：日志里直接拼接 float
+
+`Renderer.java` 原来写的是
 
 ```java
-int chunk = readUBits(8);
-int size  = SIZES[chunk >> 6];      // SIZES = {8, 10, 13, 16}
-int count = (chunk & 0x3F) + 1;     // 1..64 个顶点
-for (i < count) { x=readBits(size); y=readBits(size); z=readBits(size); }
+M3gTrace.log("cam " + (camXform == null ? "node" : "xform")
+    + " eye=" + camWorld[12] + "," + camWorld[13] + "," + camWorld[14]
+    + " m00=" + camWorld[0] + " m11=" + camWorld[5] + " m22=" + camWorld[10]);
 ```
 
-法线更紧（`readNormalsV2`）：7+7+1 bit，`z = sqrt(4096² − x² − y²)`（源码里有 ±z 的符号位），
-另有 `POOL_NORMALS` 池（x == 64 时读 3 bit 索引 6 个轴向法线）。
+`String + float` 会调 `StringBuffer.append(float)` → `Float.toString()`，
+而 **`Float.toString` 在 Vita 的 CLDC ROM 上对某些输入抛
+`ArrayIndexOutOfBoundsException`**。
 
-### 2. 本轮的产物：`tools/mbacinspect/mbacinspect.py`
+这不是新坑：log142 就在同一个文件里踩过，当时的结论是「改成打印 IEEE bits（`hx()`）」。
+`gmesh`/`gcam`/`skin`/`ndc` 那些探针都用了 `hx()`，**唯独 `cam` 和 `root t=` 两行漏了**。
 
-一个 Python 版的头部 + 顶点解码器，用来**在写任何 Java 之前**证明格式理解正确。
-用法：`python3 tools/mbacinspect/mbacinspect.py [--verts] <file.mbac|game.jar>`。
+### 修复
 
-### 3. 验证（用 `fly_and_destroy_3d` 的 25 个真模型）
+同一文件里两处：
 
-头部：**25/25 解析成功**，全部 `v5 / fmt=2/2/3 / tex=0`（这个游戏用顶点色，不用纹理
-—— 后面的渲染阶段可以省掉纹理路径）。
+1. `cam  eye=... m00=... m11=... m22=...`（第 714 行附近）：全部包进 `hx()`。
+2. `root t=... s=...`（第 762 行附近）：同一个坑，全部包进 `hx()`。
+   这行 log197 没触发只是因为第 1 处先崩了，下一次就会轮到它。
 
-顶点：**25/25 解码成功、0 失败**，而且坐标形状与模型名字对得上，这是"解析对了"的强证据：
+并加了规则性注释：**这个类里任何进入日志字符串的 float 都必须走 `hx()`**。
 
-| 模型 | 顶点 | 位流结束 | 坐标范围 | 说明 |
-|---|---|---|---|---|
-| `m_wall_x` | 560 | 2256/4812 | x −10..10, **y −600..600**, z −10..10 | 墙：**薄而高** |
-| `m_ship_e_spitfire` | 584 | 1859/5063 | x **−169..169**, y −38..49, z −101..95 | 战斗机：x 跨 338 = 翼展 |
-| `m_ship_f_helicopter` | 921 | 2847/8004 | x −100..100, **y −1..175** | 机身在上方，y 不落到负 |
-| `m_fly_bomb` | 1964 | 5953/12851 | ±80 / ±103 / ±105 | 炸弹：接近立方 |
-| `m_fragment_a` | 6 | 49/122 | −50..50 / −14..65 / −100..127 | 最小碎片 |
+### 与 ROM double 修复的关系
 
-体积校核：文件大小与顶点数线性相关（约 6.5 B/顶点，位流 + 头部 + 面的平均值），
-位流结束后剩余字节占 53–65%，与"还有法线 + 面 + 骨骼"相符。
+两个 bug 独立、都真实，且都在 log197 里：
 
-### 4. 还没做（阶段 A 剩下的 + 阶段 B）
+| bug | 证据 | 后果 |
+| --- | --- | --- |
+| ROM double 字序被翻（v04.61 回归） | `jitfp pass1(interp) ok=0/20`，`dconst=0` `i2d=0` | 数值全错 |
+| 日志里拼 float | `Float.toString()` 抛异常，调用链到 `EventQueue.run()` | `render()` 被打断，**画面冻住** |
 
-1. **法线**（`readNormalsV2`）、**面**（`readPolyC` / `readPolyV3`，带颜色索引与顶点索引位宽）、
-   **骨骼**（`readBones`）—— 解析器还差这三块，`Loader.java` 里都有，逻辑同类。
-2. **API 壳**：`com.mascotcapsule.micro3d.v3` 的 11 个类，136 个 public 方法
-   （v10 J3D 只有 58 个，结构相同但签名要多一倍；`Util3D` 这个游戏没用到）。
-3. **渲染**（阶段 B）：`Render.java`（47.5 KB）+ `Program.java`（10.5 KB，GLSL）。
-   **vitaGL 支持 GLES2**（`glCreateShader` / `glUseProgram` / `glUniformMatrix4fv` 都在
-   `vitaGL.h` 里），所以可以移植而不是重写。
-4. **验证游戏**：`fly_and_destroy_3d` 本身。**注意 JIT 浮点仍未修**（log191），
-   跑它时必须先 `jit=0`，否则无法区分"Mascot 实现错"和"JIT 算错"。
+极品飞车轮两个都中了，所以 log197 里它既算错数又冻住。
+v04.63 两处一起修。
 
+### 验证
+
+ROM 强制重建（含 `hx()` 改动，`Renderer.class` 时间戳确认更新）
+→ `bash build.sh` **Build successful**，v04.63。
+
+**未在真机运行。** 下次跑极品飞车，`vm_output.log` 里应该重新出现
+`[m3g] cam xform eye=...`（值是 IEEE bits 而不是十进制浮点），
+并且不再有 `[APPEXC] ... Float.toString`。
+
+## 2026-11-07 v04.64：diag 浮层接入 3D 帧墙钟（C 侧采集，不污染 VM）
+
+### 为什么现有的 prepare/total 都不能用来比较 JIT
+
+`vita_display.c` 的帧计时：
+
+```
+t0      = flip_to_display() 入口
+t_prep  = 我们的 CPU 工作结束（blit / letterbox / splash / diag 之后）
+t_end   = sceDisplayWaitVblankStart() 之后
+prepare = t_prep - t0
+total   = t_end  - t0
+```
+
+- **`prepare` 测不到 Java 渲染**：`flip_to_display()` 在 MIDlet 调用
+  `Graphics3D.releaseTarget()` **之后**才进入，此时 M3G 的 transform /
+  skin / shade / draw 全部已经结束。`t0..t_prep` 之间只有 blit + 覆盖层。
+- **`total` 被 vblank 钉死在 16.7 ms**：末尾有 `sceDisplayWaitVblankStart()`，
+  所以它反映刷新率，不反映 CPU 耗时。
+
+两者都无法回答「JIT 让一帧变快还是变慢」。
+
+### 做法：在 `v3d_present()` 里测帧间隔
+
+`v3d_present()` 是 `Graphics3D.releaseTarget()` 的 C 入口，即**一次完整 MIDlet
+渲染的终点**。相邻两次调用之间的间隔 = 一个完整帧周期（含全部 Java 工作）。
+
+代价：**每帧一次 `sceKernelGetProcessTimeWide()`**。
+
+对比 log197 的实测：Java 侧一次 `System.currentTimeMillis()` 是 **57 us**
+（211 倍于普通 Java 静态调用）。之前每 submesh 8 次、每帧几十个 submesh，
+一帧几十毫秒全是探针自己。C 侧每帧一次是 **57 us 每帧**，完全可忽略。
+
+### 改动
+
+**`vita_perf.h` / `vita_perf.c`**（新通道，与 `fp` 分开，因为测的是不同区间）：
+
+```c
+#define PERF3D_WIN 60
+static struct {
+    unsigned long long last_us;
+    unsigned long long acc_us;
+    unsigned int max_us;      /* 窗口内最差帧 */
+    unsigned int samples;
+    unsigned int frames;
+    unsigned int period_last;
+} fp3d;
+
+void vita_perf_3d_frame(unsigned int frame_us);
+void vita_perf_3d_get(unsigned int *period_us, unsigned int *max_us,
+                      unsigned int *frames);
+unsigned long long vita_perf_3d_begin(void);
+void vita_perf_3d_end(unsigned long long t0);
+```
+
+`max_us` 是刻意加的：log196 里出现过 `gap=1089` 这种被加载帧污染的窗口，
+**平均值会骗人，最差帧能立刻暴露窗口质量**。这是上一次分析的教训。
+
+**`vita_3d.c` `v3d_present()`**：原本有两个 `return`（HW / SW / 无后端），
+改成单一出口 `result`，`begin()` 在入口、`end()` 在出口，**任何后端都不会漏帧**。
+补 `#include "vita_perf.h"`。
+
+**`vita_diag.c`**：detail 行的第二行追加
+```
+blit %u conv %u/%u f%u 3d %u.%ums max %u
+```
+`3d` = 3D 帧周期均值（ms），`max` = 窗口内最差帧（ms）。不显示时零开销。
+
+### 验证
+
+- 三个文件 `arm-vita-eabi-gcc -fsyntax-only -Wall` 零输出；
+- `./build.sh` → `Build successful`，`APP_VER = 04.64`；
+- ELF 里有四个符号：`vita_perf_3d_begin/end/frame/get`。
+
+### 怎么用（这就是等了很久的那次干净对比）
+
+```
+launch.cfg: jit=0    跑 BioMain，等浮层 3d 数值稳定，截图记录
+launch.cfg: jit=2    同样跑一次，记录
+```
+
+判读：
+| 观测 | 结论 |
+| --- | --- |
+| jit=2 的 `3d` 明显小于 jit=0 | JIT 有效，值得继续投入 |
+| 两者接近 | JIT 对这种负载没有收益 |
+| jit=2 更大 | JIT 确实有害（这时才轮到我之前那些猜测） |
+| `max` 远大于 `3d` | 窗口里有异常帧（加载/暂停），**不要用这组均值下结论** |
+
+### 必须重测的旧结论（全部基于被污染的探针）
+
+1. 「JIT 让 drawMesh 从 46 ms 涨到 274 ms」（log193 vs log195）—— 两边都含探针，
+   且 submesh 数不同，探针占比完全不同，**无效**；
+2. 「log196 JIT 未计时 230 ms」—— 探针只占 2.9 ms，剩下 227 ms 从未被解释；
+3. 「log193 解释器 46 ms」—— 其中约 59 ms 是探针（>100%），同样无效。
+
+### 教训
+
+1. **测「一帧多快」要在帧的边界测，不是在帧内部的某段测。**
+   `prepare` 测的是 blit，`ptime` 测的是 Java 片段，两者都不是帧周期。
+2. **测量工具必须比被测对象便宜一个数量级。** 57 us 一次的时钟放进
+   每 submesh 八次的循环里，测的就是时钟。
+3. **均值一定要配最差值。** log196 的 `gap=1089` 说明窗口不干净，但如果是
+   只看均值的浮层，我根本不会想到去查它。
+
+## 2026-11-08 v04.66：**JIT 浮点真根因 = hard-float ABI 与整数寄存器调用约定不匹配**；顺带修 texenv 的 `GL_PREVIOUS` 误用
+
+**产物**：`vita-port/out/vpk/midp_vita_v04.66.vpk`，FP 闸门全绿（校准 0 错、mathfull 42/42、bitsnat 42/42、d2ihf 50/50）。
+`clean` 后全量重建通过（31 对象、库 22→23 成员）。**未在真机验证。**
+
+### 结论一：JIT 浮点错误的真正根因（此前三轮都判断错了方向）
+
+log198（v04.64）给出决定性数据 —— 同一次构建、同一个测试：
+
+| round | pass1(解释器) | pass2/3(JIT) | JIT 编译了吗 |
+| --- | --- | --- | --- |
+| BioMain | 20/20 | **5/20** | 是（`produced-code=847`）|
+| NFS | 20/20 | 20/20 | 否 |
+| BioMain#2 | 20/20 | 20/20 | 否 |
+
+**只有 JIT 真正编译的那轮失败**。失败的 15 项全是走 C 调用的路径；通过的 5 项
+（`f2d`、`l2d`、`dinst`、`dneg`、`dabs`）全是内联 VFP 指令路径。这个分布不是巧合。
+
+**根因**：`CodeGenerator_arm.cpp` 的 `call_simple_c_runtime()` 把浮点操作数放在**整数寄存器**
+（`vsetup_c_args` 把 double 拆成 `r(N):r(N+1)`），调用后也用 `fmsr`/`fmdrr` 从 **r0/r1**
+读返回值 —— 这是解释器那套整数协议。但本 VM 用 `-mfloat-abi=hard` 编译，所有 C 浮点 helper
+从 **d0/d1** 取参、往 **d0** 写结果，**完全不碰 r0-r3**。
+
+`JVM_SOFTFP_LINKAGE` 本该解决这个，但它只在 ARMCC 下定义为 `__softfp`（`kni.h:402`），
+GCC 走 `#else` → **空定义**。所以那行
+`typedef JVM_SOFTFP_LINKAGE double (*runtime_func_type)(double,double);`
+展开后是普通 hard-float 签名，没有任何 softfp 语义。
+
+反汇编证据（`libcldc_vm.a` 的 `ieee754_fmod`）：
+```
+29ec: vmov r1, s3      参数从 VFP 寄存器读
+29fc: vmov r6, s2
+2a08: vmov ip, s1
+2d90: vmov d0, r0, r1  结果写 d0
+2e70: vmov d0, r2, r3  从不写 r0/r1
+```
+
+### 修复方式：JIT 专用 `_jit` 适配器
+
+`vita_fp_overlay.S` 早就为解释器做过同样的事（`jvm_X_isoft`），但**不能直接复用**——
+**字序相反**：
+
+| | 低字寄存器 | 高字寄存器 |
+| --- | --- | --- |
+| 解释器 `_isoft` | r1 | **r0** |
+| JIT | **r0** | r1 |
+
+（JIT 侧依据：`Value` 把低字放 `lo_register`，`ensure_not_in_float_register` 用 `fmrrd`
+即 `Rt=low, Rt2=high`；`vsetup_c_args` 把 `lo_bits()` 放进编号小的寄存器。）
+
+直接喂 `_isoft` 会得到字节反过来的 double ≈ 5e-315，再被 VFP flush-to-zero 变成 0 ——
+正好复现 `dconst=0`/`dstatic=0` 的症状。
+
+所以新增 `src/vm/os/vita/vita_fp_jit_adapters.S`，30 个 `jvm_X_jit` 入口按 **JIT 字序**
+收发（`vmov d0, r0, r1` 在 `r0=low, r1=high` 下**直接就是正确的 double**），
+中间 tail-call 真正的 hard-float C helper。`CodeGenerator_arm.cpp` 的
+`vcall_simple_c_runtime()` 入口用 `vita_fp_jit_adapter()` 做地址映射 —— **一处改动覆盖
+全部 17 个调用点**，且不影响常量折叠路径（那条是 C++ 直接调用，要的就是 hard-float 版本）。
+
+**为什么适配器不能放进 `vita_fp_overlay.S`**：那个文件由 `patch_interp.sh` 合并进
+`Interpreter_arm.o`，只在**打包阶段**才进库；而 `_jit` 被普通 C++ 对象
+（`CodeGenerator_arm.cpp`）引用，**链接时**就必须存在。放进 overlay 会导致
+`target/release` 的 `cldc_vm_r` 链接失败。
+
+**为什么不用 `Obj_Files +=`**：`Obj_Files` 会被 `-include $(GEN_DIR)/Dependencies` 里的
+`Obj_Files = \...` **完整覆盖**，而该文件在 `vita_arm.cfg` **之后**被 include，所以 cfg 里的
+任何 `+=` 都静默失效（这个坑在 loopgen stub 上已经踩过一次）。
+正确做法照 `patch_kni_fp.sh` 的先例：`patch_jit_fp.sh` 在 `pack_lib` 里 `ar r` 把
+`vita_fp_jit_adapters.o` 作为**独立成员**加进库；`cldc_vm_r` 用 `EXE_OBJS +=` 单独满足。
+
+### 结论二：texenv 的 `GL_PREVIOUS` 用错了对象（非 JIT 贴图）
+
+`vita-port/src/vita_gl3d.c` 的 `FUNC_ADD` / `FUNC_SUBTRACT` 用了
+`GL_SRC1_RGB = GL_PREVIOUS`。但 M3G 公式里的 `Rv` 是**顶点色**，在 GLES1 里对应
+`GL_PRIMARY_COLOR`；`GL_PREVIOUS` 指"前一个纹理级的输出"，单纹理下就是纹理自己。
+后果：
+- `FUNC_ADD` → `Rs + Rs`（发白）
+- `FUNC_SUBTRACT` → `Rs - Rs`（全黑）
+
+只有 COMBINE 分支受影响；`MODULATE`/`REPLACE` 只引用单一源，本来就是对的 ——
+这就是为什么以默认模式为主的场景看起来"还行"。
+
+`FUNC_BLEND` 原先落到 `default` 当 `MODULATE`（相乘，必然变暗）。它**不是理论路径**：
+`Texture2D.java` 的注释记录 log134 里 CAPCOM 的游戏确实调
+`setBlending(FUNC_BLEND)`。现改为 `GL_COMBINE` + `GL_INTERPOLATE`（按纹理 alpha 在纹理
+与顶点色之间插值），比相乘接近得多，但 `blendColour` 是材质 uniform，GLES1 texenv 读不到，
+这一项仍无法复现 —— 已在注释里写明这是近似。
+
+### 结论三：`Interpreter_arm.s` 无法用当前工具链汇编（`clean` 的真障碍）
+
+loopgen 生成的是 **VFPv2 语法**（`fmsr`/`fmrs`/`fldmfds`/`stmfds`），VFPv3 已废弃这些助记符，
+`as` 报 `selected processor does not support`（即使给了 `-mfpu=vfpv3`、`-mcpu=cortex-a9`）。
+**这才是 `Interpreter_arm.o` 必须"冻结"的真正原因**，不是历史遗留的偷懒。
+
+`clean` 会删掉 `target/`，于是该成员缺失、对象数掉到 28（断言要求 ≥30）。已在
+`rebuild_vm.sh` 的 `build_target` 末尾加恢复逻辑：从 `libcldc_vm.a.bak` 提取一份放进
+`target/$FLAVOR/`（`pack_lib` 本来就要用它覆盖，这一步只是让中间状态合法）。
+
+### 教训
+
+1. **"听起来合理的架构解释"已经骗了我三轮。** 这次靠的是两个硬证据：反汇编看到
+   `d0` 返回值、以及 pass2 通过项恰好等于 VFP 内联项这个分布。
+2. **pass2 的通过/失败分布本身就是最强线索。** 通过 5 项 = 内联 VFP；失败 15 项 = 走 C 调用。
+   不要先想架构，先看这个分组。
+3. **同一个 ABI 问题会有两套字序。** 解释器和 JIT 都走整数寄存器，但一个高字在前
+   （`r0`）、一个低字在前（`r1`），复用适配器必须先核字序。
+4. **`Obj_Files` 在 cfg 里不可追加。** 规则：需要新对象时，要么进 `EXE_OBJS`（`jvm.make`
+   只 `+=` 它，不会被 Dependencies 重置），要么在 `pack_lib` 里 `ar r` 当归档成员加。
+
+## 2026-11-08 v04.67：**`Interpreter_arm.s` 改为输出 VFPv3 助记符，冻结二进制彻底退休**
+
+**产物**：`vita-port/out/vpk/midp_vita_v04.67.vpk`，FP 闸门全绿。
+**`clean` 后全量重建 exit=0**，全程不再需要 `libcldc_vm.a.bak` 里的冻结解释器。
+
+### 起因
+
+上一版把"`Interpreter_arm.s` 汇编不了"记成了 `Interpreter_arm.o` 必须冻结的**理由**。
+这个理由是错的：那些被 `as` 拒绝的只是**助记符文本**，不是指令编码。
+
+`.s` 里的 VFPv2 助记符只有 7 种、123 处：
+
+| VFPv2 | 次数 | VFPv3 |
+| --- | --- | --- |
+| `fmrs` | 44 | `vmov Rt, Sn` |
+| `fmsr` | 34 | `vmov Sn, Rt` |
+| `fmrrd` | 16 | `vmov Rt, Rt2, Dn` |
+| `fmdrr` | 16 | `vmov Dn, Rt, Rt2` |
+| `fstmfds` | 8 | `vstmdb` / `vpush` |
+| `fldmfds` | 3 | `vldmia` / `vpop` |
+| `fmstat` | 2 | `vmrs APSR_nzcv, fpscr` |
+
+这些是**同一 opcode 的新旧写法**，编码逐字节相同。改 `Disassembler_arm.cpp` 的打印即可。
+
+### 关键：`fd` 不是直接改名，要按要求区分
+
+VFPv3 的 `vldm/vstm` **没有 fd/da 形式**，只有 `ia`/`db`。VFPv2 的 `fd`（满递减栈）对应：
+
+- **load** → `vldmia`
+- **store** → `vstmdb`
+
+依据是冻结对象里的真实编码（`objdump`）：
+
+```
+fldmfds r6!, {s1}   ->  ecf60a01  = vldmia r6!, {s1}
+fstmfds r6!, {s1}   ->  ed660a01  = vstmdb r6!, {s1}
+fstmfds sp!, {s0-s31} -> ed2d0a20 = vpush  {s0-s31}
+fldmfds sp!, {...}    -> ecbd0a20 = vpop   {s0-s31}
+```
+
+还有一条易错点：**`vpush`/`vpop` 隐含 SP，不接受基址寄存器操作数**。第一版把小寄存器基址
+（`r6!`）也判成栈寻址，生成 `vpop r6!, {s1}`，`as` 报 `expecting {`。只有 `rn == sp`
+才能用它们；`jsp` 和普通基址一律走 `vldmia`/`vstmdb`。
+
+### 正确性证明（三重）
+
+1. **指令级**：把新 `.s` 汇编后与冻结 `.o` 各自 `objdump -d`，去掉地址列做 diff ——
+   9000+ 条指令**唯一差异是 objdump 打印的文件名**。
+2. **成员大小**：`patch_interp.sh` 处理新对象后输出 99304 字节，冻结版 99292 字节
+   （差 12 = 符号名字符串）。
+3. **符号**：30 个 `_isoft` 适配器、`jvm_d2i`/`jvm_f2i` 两个硬浮点入口，数量一致。
+
+### 构建流程随之简化
+
+- `rebuild_vm.sh` 的 `pack_lib` 现在**优先用新生成的** `target/release/Interpreter_arm.o`，
+  只有它缺失时才回退到 `$L.bak`。
+- `build_target` 会把 loopgen 输出的 `.s` 预置到 target 目录（clean 后它是空的），
+  并显式汇编一次——因为 loopgen 自身的 host 链接在本机构建里**预期失败**
+  （`|| true` 就是为此），流程走不到那条 make 规则。
+
+### 顺带修掉的两个 `clean` 障碍（均为既有缺陷，已用 stash 对照证实）
+
+1. **`romgen` 在 target 阶段被错误重建**。`jvm.make:598` 有
+   `ifneq ($(IsRomGen), true)` → `$(ROM_GENERATOR): make -C ../../romgen/app`。
+   target 阶段递归进 `romgen/app` 时用的是 **ARM 交叉工具链**，去链接目录里的 **x86 host 对象**：
+   `BSDSocket.o: relocations in generic ELF (EM: 3)` / `file in wrong format`。
+   romgen 是 host 工具，`build_tools` 已产出 `dist/bin/romgen`，target 只消费它 ——
+   现在从 `dist/bin` 复制一份并置新时间戳，规则就不再触发。
+2. **`OBJ_SUFFIX` / `BUILD_C_TARGET` 在 cfg 里是空的**（cfg 在 `jvm.make` 之前 include）。
+   给 `.S` 写规则必须用字面 `.o`，否则规则退化成裸 `%:` 永不匹配 ——
+   `vita_fp_jit_adapters.o` 就因此报过 `No rule to make target`。
+
+### 教训
+
+1. **"汇编器不接受"要分清是编码问题还是拼写问题。** 前者要改生成器逻辑，
+   后者只是改打印 —— 前者我按后者处理，白白冻结了一个二进制好几轮。
+2. **拿真实编码做依据，不要从助记符名字猜映射。** `fd → db` 看着像，实际 load 是 `ia`。
+3. **`clean` 全量重建才是构建脚本的真正测试。** 增量构建下这三个障碍一直隐身。
+4. 冻结产物可以让构建"看起来能过"，但它同时掩盖了所有生成链路的问题 ——
+   能重新生成时不要留着它。
+
+## 2026-11-13 v04.73：耗时探针改成「有预算」，装上就能拿到日志
+
+### 问题：每轮排查都要先加探针
+
+用户连着几轮问「哪里慢」，但 `PT_ON = false` 意味着出货版**一个耗时数字都没有**。
+每次都要专门编测量版 → 用户等一轮 → 才有数据。这个循环本身就是浪费。
+
+而 `PT_ON = true` 不能直接开：`System.currentTimeMillis()` 在这个移植上是
+`sceKernelGetProcessTimeWide()` 系统调用，**单次 57 µs**（NativeCallTest 实测，
+是普通 Java 静态调用的 211 倍）。一个子网格 8 次、61 个子网格 = **488 次 =
+28 ms/帧纯净水开销**。log196 的 `preDraw=261ms` 曾经就是这个。
+
+### 解法：预算是有限的，用完就彻底关
+
+```java
+static final boolean PT_ON = true;   // 编译期常量，调用点仍能折叠
+static int ptBudget = 6;             // 还能测 6 个窗口
+
+static long ptNow() {                // 所有取时的唯一入口
+    return (PT_ON && ptBudget >= 0) ? System.currentTimeMillis() : 0L;
+}
+```
+
+`ptReport()` 每打印一个窗口就 `ptBudget--`，归零后置 -1：
+
+- `ptNow()` 返回 0，**不再碰系统时钟**
+- `ptAdd()` / `ptReport()` 在第一个 `ptBudget < 0` 判断处早退
+- 稳态开销 = 每个调用点一次 static int 比较，与 `PT_ON = false` 相当
+
+6 窗口 × 20 帧 = **前 120 个 released 帧**，正好覆盖加载和进场。
+
+### 同时补的两类日志
+
+**1. `prate` 行（Java 侧，每窗口一条）**
+
+原来的 `ptime` 只有阶段总和，`drawMesh=751ms` 无法区分「61 个便宜网格」和
+「3 个极贵网格」。新增：
+
+```
+prate meshes/frame=N us/mesh=N | frame verts=N tris=N
+      | drawMesh ms/kvert=N ms/ktri=N | present=Nms blit=Nms total=Nms
+```
+
+`us/mesh` 判单个网格是否病态，`ms/kvert`、`ms/ktri` 判是几何瓶颈还是状态瓶颈。
+全整数运算 —— 这个 VM 的 float 打印会抛异常（见 `cam` dump 那条注释）。
+
+**2. `gl3d t` 行（后端侧，每 20 帧一条，同样 6 窗口预算）**
+
+Java 侧只能看到它自己包的边界；一次 `drawMesh()` 内部的顶点上传、GL 状态翻转、
+`glDrawArrays` 本身、驱动侧阻塞，在那边是**一个数字**。所以直接在
+`vita_gl3d_draw_uv()` 里包住 `glDrawArrays`：
+
+```
+gl3d t us/frame: draws=N draw=N (N/draw) present=N n=WxH
+```
+
+**`us/draw` 是关键判据**：几百个顶点的网格如果单次 draw 要几百 µs，GPU 是被
+别的东西（回读、纹理上传、状态切换）卡住的；如果随顶点数线性增长，才是几何瓶颈。
+
+### 本轮同时确认的既有事实
+
+- `present split` 探针（v04.28 就有）给出的精确分解可用：
+  `v3d=6847 (backend 6073) conv=2051 copy=604` —— 已按此把 `conv` 换成
+  无分支位交换（v04.72）。
+- `ptBindAt`/`ptReleaseAt` 的计时点**本来就在** `Graphics3D` 里，
+  `ptMs[0]/[1]/[7]/[8]/[20]` 都有赋值 —— 之前以为是缺口，核实后不是，
+  只是它们用裸 `System.currentTimeMillis()`，本轮统一改成 `ptNow()`。
+- ROM 字符串表会剪掉未引用的字面量：`ptime`/`prate` 在 `ROMImage_*.cpp` 里
+  grep 不到，但 `ptime` 在 log196 确实打印过。**不能用「字符串在不在 ROM 里」
+  判断探针是否生效**，要看运行时日志。
+
+### 验证
+
+`ROMImage` 重建 → `javap` 确认 `ptNow/ptBudget/ptWinVerts/ptWinTris` 都在
+class 里 → `bash build.sh` **Build successful**。v04.73。
+**未在真机运行。**
+
+下次日志应该出现：
+- `[m3g] ptime ms=...` 6 条
+- `[m3g] prate meshes/frame=...` 6 条
+- `[m3g] ptime: budget spent, phase timing OFF for the rest of this round`
+- `gl3d t us/frame: draws=...` 6 条
+
+## 2026-11-16 v04.80 double 统一为原生小端（待真机）
+
+- 配置根因：Vita 设置 ALWAYS_LSW_FIRST_FOR_DOUBLE，却未实现 linux_arm.cfg 末尾的覆盖逻辑。现 loopgen、romgen 的目标、target VM 均使用 MSW_FIRST_FOR_DOUBLE=false；rebuild_vm.sh 的目标参数为 =0。MIDP 通过 build_vita.sh 生成的后置平台规则以 =0 编译 ROMImage.o，共享 MIDP.gmk 不改。
+- 移除 CodeGenerator_arm.cpp 的 VITA double 内存/native 返回换序，以及 Oop.hpp 的 MSW-first accessor；ConstantPool 恢复普通 double_field 读取与按宏写入常量。解释器 FP overlay、KNI double 返回同步低字在前，jvm_d2i_jit 直接跳转同序的 _isoft。hard-float ABI 桥仍保留，不能因字序统一而删除。
+- tools 阶段显式隔离 IsLoopGen/IsRomGen；强制串行重建，避免递归构建串用生成头及共享 dist 安装竞争；romgen 宿主汇编使用 --32。tools 末尾显式生成完整 Interpreter_arm.s；打包禁止缺失时回退旧归档。已从新工具清理 target、重建 VM、删除并重建 MIDP ROM，最终 VPK 为 v04.80。
+- 模型的 double 栈编码、Math 返回解码及 KNI double 返回检查同步低字在前，数值期望不变。两次完整最终 ELF 检查：校准 0 差异，解释器 40/40，Math 42/42，hard-float 转换 50/50，JIT integer ABI 50/50，KNI 42/42。最终 ELF 仅有 _rom_linkcheck_mffd_false。尚未执行真机 JIT 方法。
+- 上机先跑 BioMain jit=0，再 jit=2、heap_mb=14；两轮 jitfp 均须 20/20。jitraw 的 3.0 应为 00000000,40080000，bits 应为 4008000000000000；检查投影 m0/m5、人物及动作。历史条目和部分历史源注释描述旧 MSW-first 布局，不代表 v04.80 的有效配置。
+
+## 2026-11-16 v04.79 JIT native double 返回字序修复（待真机）
+
+- log204 的 v04.77 JIT 自检从 6/20 提升到 16/20，剩余 cos0/sin90/sqrt/dlocal 均包含 Math native 调用；dlocal 包含 sqrt，不能单凭它失败判定局部栈有独立缺陷。JIT 投影 m0/m5 为零、人物屏幕 AABB 缩为一个点；解释器同项正常。
+- 静态调用将 is_native 传给 adjust_for_invoke。最终 ELF 的 native_math_* 桩经 *_isoft 返回 r0=高字、r1=低字，原 JIT 分支用 fmdrr(dst,r0,r1) 反读。CodeGenerator_arm.cpp 仅对 VITA native double 返回改为 fmdrr(dst,r1,r0)；普通 Java 返回、float 和 JIT C helper 返回不改。
+- VM 重编及 v04.79 VPK 构建成功。最终 ELF 校准 0 差异、解释器 40/40、Math 42/42、hard-float 转换 50/50、JIT integer ABI 转换 50/50、KNI 42/42。宿主闸门不执行 JIT 生成的调用者，需真机 BioMain jit=2、heap_mb=14 验收 jitfp pass2/3=20/20、投影 m0/m5 非零及人物恢复。
+
+## 2026-11-15 v04.77 JIT double 内存字序对齐（待真机）
+
+- log203 的 `[jitraw]` 从当前 task mirror 直接读到 JitSelfTest 静态 double 两字：3.0=`40080000,00000000`、4.0=`40100000,00000000`、0.5=`3fe00000,00000000`、2.25=`40020000,00000000`。JIT 轮编译 830 个方法，`jitfp` pass2/3 仍为 6/20，解释器轮 20/20；这证明字段布局和 JIT VFP 原生小端加载不一致。
+- `CodeGenerator_arm.cpp` 的 VITA `T_DOUBLE` load/store 按解释器的首字高位约定转换，涵盖 VFP 寄存器、整数寄存器、立即数及共用的字段/数组/局部位置；不改变 long 和其他平台。`Oop.hpp` 的 VITA `double_field` / `double_field_put` 同时按 MSW-first 读写，避免 `InstanceClass::initialize_static_fields` 的 C++ ConstantValue 写入与解释器、JIT 使用不同布局；`ConstantPool::double_at` 专用读取未改，`TypeArray` 复用该 accessor。
+- `./rebuild_vm.sh` 打包 23 个库成员；v04.77 VPK 构建成功。最终 ELF 浮点闸门：校准 0 不一致、解释器 40/40、Math 42/42、hard-float d2i/f2i 50/50、JIT integer ABI 50/50、KNI 42/42。**闸门不执行 JIT 编译出的 Java 方法。** 上机需用 BioMain、heap_mb=14、jit=2 对照 `jitfp` 三轮（重点 pass2/3 是否 20/20）、`skin bind singular`、`rot#2 cos` 和游戏画面；失败则继续核对跨解释器调用与栈槽位字序。保留 `[jitraw]` 诊断供复核。
+
+## 2026-11-14 v04.75 JIT 原始字段诊断
+
+- `debug/tools/fpmodel/d2ihf.py` 增加 JIT integer ABI 的 50 个转换用例，r0/r1 提供参数、d0/s0 放不同的干扰值，直接执行最终 ELF 的 `jvm_d2i_jit` / `jvm_f2i_jit`；50/50 通过，失败退出码非零。这验证适配器入口，不等于验证 JIT 生成的方法。
+- `BytecodeCompileClosure::get_static` 在 VITA + isolates 下仅对 `com/sun/m3g/JitSelfTest` 的 double 静态字段输出 `[jitraw] getstatic class=... offset=... bci=... words=首字,次字`，最多 24 行，先检查 task mirror 初始化状态及字段边界。不通过 double/native 参数传递，不修改字段，不在逐帧路径采样。
+- v04.75 VM 库和 VPK 构建成功；最终 ELF 含 `[jitraw]`，校准 0 差异、解释器 40/40、Math 42/42、hard-float 转换 50/50、JIT integer ABI 转换 50/50、KNI 42/42。真机待验证：BioMain、jit=2、heap_mb=14，收集 jitraw 与 jitfp。3.0 的两字若为 `40080000,00000000` 表示高字在低地址，若为 `00000000,40080000` 表示原生小端；按字段偏移识别，不把 Double.doubleToLongBits 的输出当内存转储。
+
+## 2026-11-13 JIT double 路径复核（v04.73 构建，待真机）
+
+- 撤回上轮在 `CodeGenerator_arm.cpp` 的 `load_from_address` / `store_to_address` 加的统一 double 换序：它把字段、数组、局部变量一律当成高字在前，但 `Oop::double_field_put()` 在小端 Vita 上直接写原生 C double（低字在前）。log201 的 `Double.doubleToLongBits` 是 native 调用结果，不是内存原样转储，不能单凭那行认定所有字段的存储序。旧版本 `jitfp` 6/20 仍未解决。
+- 核对 `vita_fp_jit_adapters.S` 时发现 `jvm_d2i_jit` 原先从未初始化的 `d0` 搬运 `r0/r1`，而传入值本来就在 `r0=低字、r1=高字`。现交换 `r0/r1` 后跳 `jvm_d2i_isoft`；`jvm_f2i_jit` 去掉无用的 `vmov s0,r0`。库和最终 ELF 的反汇编均确认新指令；VM 重编成功（23 成员、30 个 `_jit` 符号各一份），VPK 构建通过；最终 ELF 的 fpmodel 校准 0 差异、解释器 40/40、Math 42/42、d2i/f2i 50/50、KNI 42/42。fpmodel 不执行 JIT 生成代码，须用真机 `jitfp` 验证。
+- `heap_mb=14` 是可执行 VM 块的经验上限，不是 Java 总堆的硬上限：`ObjectHeap` 请求堆容量另加标记栈和对齐空间，14 MiB 的 VM 块请求向上取整为 15 MiB；15 MiB 堆会请求 16 MiB 块，log188 实测返回 `0x80024b0b`。`runMidlet.c` 因此对大于 14 MiB 的堆提前选解释器；`OsMemory.cpp` 在实际块申请失败时再次关闭 JIT。设备剩余内存及 VM 块复用会影响成功率，14 MiB 也并非每轮必然分配成功。
+
+## 2026-11-18 v04.86：同场景 JIT drawMesh 慢的 native 边界取证（待真机）
+
+- 更正：log205 的 BioMain JIT 与解释器是同一个场景，不能用读档失败臆断场景不同。约 3 mesh、7.6～7.8 万顶点的前 80 帧，JIT `drawMesh=302..314ms/帧`，解释器同量级 `41..56ms/帧`；底层 gl3d draw 双方都约 11..12ms/帧。JIT 生成约 813 个方法且 jitfp 20/20，微基准的加速没有体现在游戏帧上。
+- `TriangleStripArray.triangleList()` 缓存 `tris`，不是逐帧展开索引。Java ptime 是嵌套采样，不能将内层阶段相加后断言差额属于某一具体函数；前 120 帧还受 `currentTimeMillis` 约 57us/次的探针污染。现有 gl3d 计时不含 KNI_GetRawArrayRegion 从 Java VM 堆复制顶点、颜色、UV、索引及 native 的 expand_by_index；这些是一个可证伪的候选，不是已确认根因。
+- `m3g_native.c` 的 NativeBridge.draw 加入限量 C 时钟：每轮前 120 次及 361..480 次调用分别记录每 20 次平均的 `copy/expand/total us/call`，NativeBridge.init 重置预算。普通调用区间不计时；此数据与 gl3d draw 比对，若二者均远小于 drawMesh 差额，下一步应调查 Java 方法/VM 调度而非继续优化 native 拷贝。重编 m3g_native.o 并更新 libobj.a 后生成 v04.86 VPK，ELF 确认包含 `draw native calls=`；浮点闸门在 v04.85 链接包已通过，v04.86 仅调整该计时窗口，未在真机运行。
+
+## 2026-11-20 v04.90：保留不满 60 帧的 JIT 性能窗口（待真机）
+
+- log208 的 JIT 轮已过 120 次 present，但 2 秒以上的间隔会清空未满窗口，正常退出也未输出尾窗。现在 `vita_perf.c` 在长间隔处先输出 `kind=before_gap`，再单列 `kind=gap`；正常返回由 `vita_main.c` 输出 `kind=exit` 和有编译活动的 `kind=exit_pending`。每条带 `jit`、`samples` 和编译耗时，长间隔及退出后未完成帧的编译时间不计入前一窗口。
+- 普通窗口 `compile_us / samples` 是平均每个有效帧间隔的同步编译微秒数。`kind=gap` 是单独的长间隔，`kind=exit_pending` 的 `samples=0`，两者不参与普通帧均值。本次没有调整堆或 JIT 策略。
+- `vita-port/build.sh` 构建成功，v04.90 ELF 与 VPK 已核对。宿主模拟时钟验证了长间隔前尾窗、长间隔、正常退出尾窗、退出待处理编译及完整 60 样本窗口，重复退出不会重复输出。真机仍待确认。
+
+## 2026-11-18 v04.87：同步编译与 native 封送按模式取证（待真机）
+
+- Compiler.cpp 在 VITA 的 process_compilation_queue 使用作用域计时，所有返回路径通过弱回调累计同步编译微秒、次数、最长单次；不改变编译策略。perf.log 每 60 个有效 3D 帧间隔输出实际 jit 状态及 compile_us/compile_n/compile_max_us；compile_us 是窗口总量，除以 60 才是每帧编译开销。首帧建立基线，超过 2 秒的间断丢弃未满的帧窗口及编译窗口；3D 初始化重置窗口。
+- m3g_native.c 的 native draw 分段数据额外写入保留两轮的 crumb.log，并带实际 jit=0/1，避免只剩最后进程 midp_stderr.log 的解释器数据。原有每轮前 120 次和 361..480 次采样范围保留。
+- gl3d 日志改为 window_frames=20、draw_us_sum 和 present_last_us，明确 draw 为窗口累计、present 为最近一次，不再错误标作每帧值。
+- VM 重编、m3g_native.o 重编并归档、v04.87 VPK 构建均通过；最终 ELF 验证三项统计字符串与回调符号。浮点校准零差异、解释器 40/40、Math 42/42、两组转换各 50/50、KNI 42/42，git diff --check 通过。未上机，不能宣称已找到性能根因。
+
+## 2026-11-17 v04.84：JIT VM 域堆的 RMS I/O 中转与失败止损（待真机）
+
+log206：解释器轮读取 `0` 存档得到 `next=2 live=1 data=392`；JIT 轮同一路径 `pos=0 file=432 want=40` 返回 `0x8001000e`，随后 `salvage (bad signature)` 把文件记录成只有 40 字节。这个负错误码在 storageRead 只判断 `-1` 时穿透到了 Java；未读到头部不等于坏签名。JIT 仍编译 820 个方法，自检 20/20，和 RMS 故障是不同问题。
+
+- `vita_pcsl.c` 仅对 `/rms/` 路径用 1 KiB native 栈缓冲分块读写，避免 `sceIoRead`/`sceIoWrite` 直接访问 VM 域 Java 数组；负内核结果记录原码并返回 PCSL 的 `-1`。读入字节后才复制到 Java 数组。该办法针对 VM 域缓冲区的假设，仍需真机验证。
+- `RecordStoreImpl.java` 头部读不足 40 字节时抛 `IOException`，走原有的关闭文件/释放锁路径，不能再按坏签名执行会写盘的 salvage。有效且已读满头部的坏签名仍走旧修复分支。
+- `build.sh midp` 已更新预验证 class、classes.zip、ROMImage.o 与 libobj.a；`javap` 确认新异常分支。v04.84 VPK 构建成功，最终 ELF 有 `RMS read error` 诊断和 `_rom_linkcheck_mffd_false`；FP 闸门校准零差异、解释器 40/40、Math 42/42、两组转换 50/50、KNI 42/42。
+- 真机需以仍有记录的存档验证：JIT=2、heap_mb=14 下 `open name='0'` 应读出非零 live/data，不能再有 `header read SHORT` 或 `RMS read error`；切回 jit=0 确认同一记录仍在。已经被旧版截成 40 字节的档案，本修复不能还原原有内容。
+
+## 2026-11-17 v04.83 贴图重复的真根因：NPOT 补齐后没缩放 UV（v04.62 的数学错误）
+
+**产物**：`vita-port/out/vpk/midp_vita_v04.83.vpk`，FP 闸门全绿（校准 0 错、
+mathfull 42/42、bitsnat 42/42、d2ihf 50/50）。**未在真机运行。**
+
+### 症状与本次定位方法
+
+贴图从 v04.62 起一直不对（log197→log206），期间我连续四轮按代码猜测并改错
+（glViewport、present 裁剪、texenv、double 字序），用户多次指出"瞎改"。
+本轮改用**截图像素测量**，不再靠读代码推断。
+
+### 决定性数据（测量，非推断）
+
+把 3D 区（屏幕 x 285..685、y 68..373）逐行做自相关，找重复周期：
+
+| 日志 | 版本 | 最大自相关 | 位置 |
+| --- | --- | --- | --- |
+| log196 | v04.60 | **16%**（无尖峰，各偏移均等） | — |
+| log206 | v04.82 | **44% / 27% 尖峰** | **215 px**，相邻偏移骤降到 26%/23% |
+
+尖峰即真实周期。进一步找画面里红/蓝标记块的聚类间距：
+log196 = **148 px**（应为 87 逻辑行），log206 = **83 px**。
+
+### 数学验证（把两个周期都对上）
+
+v04.62 把 NPOT 纹理补齐到 2 的幂，pad 区**平铺原图**，但**没缩放 UV**，
+于是 GPU 采到 pad 里的第二份拷贝。
+
+- `120x90 -> 128x128`，主视口 `240x180`：`(90/128) x 180 x 1.7 = 215.2 px`
+  → 实测 **215 px** ✓
+- `90 -> 256`（存在更长的补齐），地板视口 `240x140`：
+  `(90/256) x 140 x 1.7 = 83.7 px` → 实测 **83 px** ✓
+
+两个独立周期同时吻合，排除巧合。
+
+### v04.62 注释里的论断是错的（必须更正）
+
+原文写："Scaling the UVs by w/pw instead would NOT be equivalent: REPEAT wraps
+`(u+k)*w/pw` differently from `(u*w/pw)` for a non-integer tile offset k"。
+**这是错的**，正是缺了 UV 缩放才导致贴图坏掉：
+
+- 原 NPOT + REPEAT at u → texel `((u+k) mod 1) * w = (u*w) mod w`
+- 补齐 POT + UV 缩放 `u*w/pw` → texel `u*(w/pw)*pw = u*w`，内容 `orig[u*w mod w]`
+
+两者**对任意 u 完全相同**，包括平铺（pad 存的是偏移恰好 w 的同一张图）。
+
+### 修法
+
+`vita_gl3d.c`：补齐时记录 `g_tex_us/g_tex_vs = w/pw, h/ph`；
+`vita_gl3d_texture_bind()` 在**纹理切换时**（`g_tex_mat_slot` 缓存，不是每次 draw）
+用 `glMatrixMode(GL_TEXTURE) + glScalef()` 施加。Java 侧 UV 一个都不改。
+`vita_gl3d_texture_free()` 把 `g_tex_mat_slot` 置 -1 避免陈旧。
+
+vitaGL 侧已确认支持：`matrices.c` 的 `glMatrixMode` 有 `GL_TEXTURE` 分支，
+`texture_matrix` 经 `TEX_MATRIX_UNIF` 上传到 FFP 顶点着色器（`ffp.c:1290`）。
+
+### 数值验证（修复后采样点与原图精确相等）
+
+| 纹理 | 补齐 | us | vs | u=0.5 原图 → 修复后 |
+| --- | --- | --- | --- | --- |
+| 120x90 | 128x128 | 0.9375 | 0.7031 | 60.00 → **60.00** |
+| 250x189 | 256x256 | 0.9766 | 0.7383 | 125.00 → **125.00** |
+| 64x64 | 64x64 | 1.0 | 1.0 | 32.00 → 32.00 |
+
+修复前 `120x90 @ u=0.5` 采到 texel **64**（不是 60），越界进 pad 区 → 第二份拷贝。
+
+### 教训
+
+1. **不补齐 + CLAMP_TO_EDGE 也能跑**，但会丢掉游戏想要的平铺；补齐 + 缩放 UV
+   才是精确等价解。
+2. 加 padding/重排这类"等价变换"改动，必须同时给出**采样点的数值证明**，
+   否则只是看起来等价。
+3. 贴图类问题只靠读代码判断会反复错；用截图的**自相关周期**把"哪个尺寸的纹理
+   在哪个视口下重复"算出来，能一次锁定。
+
+## 2026-11-19 v04.88 帧差探针：判定"静止也闪"是渲染不确定还是游戏真在动
+
+**产物**：`vita-port/out/vpk/midp_vita_v04.88.vpk`，FP 闸门全绿。**未在真机运行。**
+
+### 背景：log207 的桌边灰线
+
+log207（v04.86）贴图重复已修好，但用户报告"底部桌子边缘线条从黑变灰，一闪一闪，
+**静止也会闪**"。桌面边缘定位在虚拟屏幕 x≈91..144、y≈176..184。
+
+同一像素红色通道在 7 张截图的序列：`41 → 82 → 74 → 66 → 57 → 82 → 82`，
+其中 82/74/66/57 **每次递减 8 或 9**，而 8 正是 RGB565 的 1 个亮度级
+（5 位→8 位扩展差 1 级 = 8）。所以是**按 1 个色阶为单位单调漂移**，不是随机翻转。
+
+### 本轮已用源码证伪的假设（都不要再重复调研）
+
+| 假设 | 结论与证据 |
+| --- | --- |
+| 深度缓冲只有 16 位导致 z-fighting | **错**。`glRenderbufferStorage(GL_DEPTH_COMPONENT16)` 的参数被 vitaGL 忽略，`gxm.c:init_depth_stencil_buffer()` 实际用 `SCE_GXM_DEPTH_STENCIL_FORMAT_DF32M`（32 位浮点） |
+| `glReadPixels` 未等 GPU | **错**。vitaGL `framebuffers.c` 的 `glReadPixels` 内部调 `sceGxmFinish(gxm_context)` |
+| blit 缩放表有空列 | **错**。`blit_run[virt_w] = dst_w` 覆盖全宽，且 `compute_scaling()` 只在初始化调一次，blit 是确定性的 |
+| 亚像素排序不稳定 | **错**。`Renderer` 用稳定插入排序，结果确定 |
+| 1.7 倍非整数缩放产生缝隙 | **错**。`dst_w=407, dst_h=543`，`blit_run` 按 `ceil(s*65536/step_x)` 精确划分，无空洞 |
+
+**重要教训**：上一轮我在没查 vitaGL 源码的情况下断言"16 位深度精度不足"，
+是错的。凡是涉及第三方库行为的结论，必须读它的源码，不能从 GL 参数名推断。
+
+### 探针设计（v04.88）
+
+位置：`vita_gl3d_present()` 里 `glReadPixels` 之后、行拷贝之前。这是**分界点**——
+之前的输出是 GPU 自己产出的，之后（行拷贝、Java drawRGB、CDRAM 双缓冲、2D UI）
+已全部排除是确定性的。
+
+三行输出，每帧一组（前 24 帧逐帧，之后每 10 帧）：
+
+```
+gl3d diff#N n=240x320 changed=A/T box=x0,y0..x1,y1 changed_box=B/T px=X,Y=RRGGBB
+gl3d diff#N worst=X,Y d=D RRGGBB->RRGGBB
+gl3d diff#N bands=b0,b1,b2,b3
+```
+
+- `changed` — 与上一帧差异 >8 的像素数（>8 才算，滤掉量化噪声）
+- `worst` — 单像素最大跳变的位置和前后值，**坐标是 top-left 虚拟屏幕空间**，
+  乘 407/240 与 543/320 得到截图物理像素
+- `bands` — 按屏幕四等分的差异分布，用来区分"一条边在动"（单带亮）
+  和"整场景在动"（多带亮）
+
+预算 `GL3D_DIFF_WINDOWS = 6` 个窗口后自动关闭，**与 timing 探针预算独立**
+（timing 探针 6 窗口后就会耗尽，本探针必须能在其后继续工作）。
+shadow frame 为 `g_w*g_h*3` 字节 malloc，失败时打印一次并关闭，避免静默失效。
+
+### 配置（`ux0:/data/J2ME00001/defaults.cfg`，每键一行）
+
+| 键 | 作用 |
+| --- | --- |
+| `m3gdiff=0` | 关闭探针（默认开） |
+| `m3gdiffbox=x0,y0,x1,y1` | 只统计该矩形，坐标同 `setViewport` 的 top-left 空间 |
+| `m3gdiffpx=x,y` | 每帧打印该点的 RGB |
+
+按 log207 的定位，桌边在虚拟 x≈91..144、y≈176..184，可用
+`m3gdiffbox=85,170,150,190` 把统计压到那块，`m3gdiffpx=144,179` 盯单点。
+
+### 判读方法（下次拿到 crumb.log 直接对照）
+
+1. `changed=0` 恒定 → GL 输出稳定，问题在 present **之后**（blit/双缓冲/2D 层）
+2. `changed` 反复非零且 `worst` 的 `RRGGBB->RRGGBB` **在两个值之间来回** → 渲染不确定
+3. `changed` 非零但 `worst` **单调漂移** → 游戏自身在动（动画/光照），不是缺陷
+4. `bands` 只有一个带亮 → 单条边在动；四带都亮 → 整场景在动
+
+## 2026-11-20 v04.89 桌边局部帧差探针
+
+### 关键文件修改记录
+
+- `vita-port/src/vita_gl3d.c`：log208 的 v04.88 探针默认扫全屏、未记录固定点，且采样预算未递减。地图视口每三次回读的 77 像素变化发生在桌边区域之外，不能用于定位桌边。
+- v04.89 按 `240x320` 目标、`0,40 240x180` 视口筛选回读。默认比较虚拟坐标 `[85,150) x [170,190)`、记录 `(144,178)`，保留 `m3gdiffbox`、`m3gdiffpx` 覆盖和 `m3gdiff=0`。每条日志带微秒时间戳、固定点原始 RGBA 及区域内变化最大像素的前后值，最多采 240 次后释放缓冲。`prev=0` 表示没有连续同视口的前一帧可比。
+- 前一节的判读规则过强。同一位置的回读变化只能说明差异在此处已经出现，不能区分动画与渲染缺陷。若回读在可见闪烁期间稳定，需对照后续合成或显示层的数据。
+- `vita-port/CMakeLists.txt`：诊断包版本更新为 04.89。真机待采日志。
+
+## v04.93：记录每轮 JIT 编译预算
+
+- `vita_jit.c` 在 `crumb.log` 记录轮次、策略、`MaxCompilationTime`（ms）和 `CompilationAbstinenceTicks`。数值来自启动时的 VM 全局变量，弱符号缺失时为 `-1`。实际是否执行编译以 `[PERF] 3d` 的 `jit` 和编译计数为准。
+- `vita-port/build.sh` 构建成功，已确认 v04.93 ELF 包含新日志格式。真机日志待验证。
+
+## v04.91：降低同步编译占用，修正逐游戏 JIT 设置
+
+### 关键文件修改记录
+
+- log209（BioMain，v04.90，实测 333 MHz）的五个 JIT 普通窗口共 112 个有效帧间隔，编译队列累计每帧约 206.9 ms。单次常接近 VM 默认的 30 ms。`vita-port/src/vita_jit.c` 在启用 JIT 的轮次将 `MaxCompilationTime` 设为 4 ms、`CompilationAbstinenceTicks` 设为 2，沿用 VM 的安全暂停与续编机制。4 ms 是协作式目标；减少编译占用与预热时间的取舍待真机验证。
+- `vita-port/src/vita_main.c` 在选定本轮 JAR 后用现有 game.cfg 解析器读 `jit`，缺省继承 launch.cfg；`vita-port/src/vita_menu.c` 分别显示 JIT 和 Java 堆标题，提示 14 MB 测试配置。
+- `vita-port/src/vita_diag.c` 将半透明面板按每块最多 128 像素批量读入、混合再写回，保留原混色和裁剪。log209 同时开启了详细浮层；实机上的显示准备耗时需重新测量。
+- `vita-port/build.sh` 成功生成 v04.91，FP 闸门通过。宿主验证覆盖首轮逐游戏覆盖、切换、全局继承、首轮限制、执行内存探测失败、VM 编译参数和 288 组面板逐像素对照。VPK CRC、内部版本与 eboot 内容核对通过。尚无 v04.91 的真机帧率数据。
+
+
+## 2026-11-21 log209 判读：桌边黑↔灰是双稳态整块翻转，翻转前必有贴图重建
+
+**产物**：`vita-port/out/vpk/midp_vita_v04.92.vpk`（贴图计时探针），FP 闸门全绿。
+**未在真机运行。**
+
+### log209 的决定性数据（v04.90，JIT 轮，主视口 0,40 240x180）
+
+探针采样区 `[85,150) x [170,190)`＝1300 像素，共 192 次采样，9 次非零，其中两次是全区域：
+
+| 采样 | 时刻 | 变化 | 固定点 rgba | worst |
+| --- | --- | --- | --- | --- |
+| #77 | 143.91 s | **1300/1300** | 6c6a5cfa → 54534bff | (100,172) 020202ff→666b6dff |
+| #85 | 149.62 s | **1300/1300** | 54534bff → 6c6a5cfa | (100,172) 666b6dff→020202ff |
+
+`(100,172)` 在 `020202`（黑）与 `666b6d`（灰 0x66）之间来回，差 107（约 13 个 RGB565
+级）——正是用户说的"黑色变灰色"。翻转是**完全双稳态**：1300 像素要么全变要么全不变，
+没有中间过渡，且都在 **2.87 s / 2.95 s 停顿之后**。
+
+### 翻转前必然出现贴图重建
+
+```
+#76 静止 → draw#11 texid=12 / draw#12 texid=13 → #77 整区域翻转
+#84 静止 → draw#13 texid=14 / draw#14 texid=15 → #85 整区域翻回
+```
+
+两次都是 `nv=6`、UV 0..1 的全屏四边形。资源侧 `tex#11`/`tex#13` 同为 `120x90 fmt=99`
+但 `distinct` 分别为 863/878，说明游戏**不复用墙面贴图，每次新建实例**。
+
+### 本轮排除项（已查源码，勿重复调研）
+
+- 深度精度：vitaGL 实际用 `DF32M`（32 位浮点），`GL_DEPTH_COMPONENT16` 参数被忽略。
+- `glReadPixels` 同步：vitaGL 内部调 `sceGxmFinish`。
+- blit 缩放：`blit_run` 覆盖全宽、只构建一次，确定性。
+- 排序：稳定插入排序。
+- 贴图反复创建：全轮仅 14 张，未反复。
+- 地图视口切换：翻转全程在 `0,40 240x180` 内。
+
+### v04.92 新增贴图计时探针
+
+`vita_gl3d_texture_create` / `_free` 各一行，与帧差探针共用同一单调时钟：
+
+```
+gl3d tex create id=N WxH ms=耗时 live=存活数 t=秒.毫秒
+gl3d tex free   id=N          live=存活数 t=秒.毫秒
+```
+
+`live` 用于区分"重建平衡"与"只建不释放（泄漏/抖动）"；上限
+`GL3D_TEXTURE_PROBE_LINES=64` 行。帧差采样预算同时由 240 提到
+`GL3D_DIFF_SAMPLES=900`——log209 里 192 次在翻转前就用尽，窗口不够。
+
+### 下次真机要回答的问题
+
+2.87/2.95 s 的停顿是**重建贴图的开销**（可优化），还是**游戏主动等待**（则闪烁是
+标题自身行为）。看 `gl3d tex create ... ms=` 是否落在停顿窗口内、耗时是否量级匹配。
+
+## 逐游戏 AOT 实施方案（设计阶段）
+
+### 关键文件修改记录
+
+- [AOT_IMPLEMENTATION_PLAN.md](AOT_IMPLEMENTATION_PLAN.md) 记录系统 ROM 的 331 个预编译方法、log209 的同步编译基线，以及普通 JAR 独立镜像的实施顺序。先验证系统热点命中和收益，再以跨进程复用、解释执行回退和 32 MiB Java 堆共存验收逐游戏原型。
+
+## 2026-11-22 log211 判读：贴图创建耗时 ms=0，闪烁触发源是"新建贴图后画 U=0 竖条"
+
+**产物**：log211 来自 **v04.93**（非本仓库 v04.92，中间有其他会话改动）。两个探针均生效。
+
+### 一句话结论
+
+贴图创建耗时全部 `ms=0`（<1 ms），2.9 s 停顿**不是重建贴图的开销**。但每次整区域翻转前
+必定出现"新建 2 张贴图 + 用第二张画一条 U=0 的竖条"，时序严格对应。
+
+### 贴图计时探针（v04.92 新增，首次生效）
+
+```
+gl3d tex create id=1..5   64x64   ms=0  live=1..5    t=0.000 ~ 10.847
+gl3d tex create id=6..9  128x128  ms=0  live=6..9    t=39.245 ~ 41.071
+gl3d tex create id=10      64x64   ms=0  live=10     t=43.877
+gl3d tex create id=11..14 128x128  ms=0  live=11..14 t=57.083 ~ 62.536
+```
+
+`ms=0` 全部落在 1 ms 以下；`live` 只增不减（14 张后停止，未超 64 槽上限）。
+→ **排除"贴图重建耗时导致停顿"**。
+
+### 翻转与贴图创建的严格时序（行号即真实顺序）
+
+```
+行 223  tex create id=11 128x128 ms=0 t=57.083
+行 224  draw#11 texid=12  uv0=(0,1.0)   uv1=(1.0,1.0)     全屏 quad
+行 226  tex create id=12 128x128 ms=0 t=57.413
+行 227  draw#12 texid=13  uv0=(0,0)     uv1=(0,0.453)     U 恒为 0 → 1px 竖条
+行 229  diff#52  changed=1300/1300  rgba 6c6a5cfa→54534bff  worst(100,172) 020202→666b6d
+
+行 244  tex create id=13 128x128 ms=0 t=62.125
+行 245  draw#13 texid=14  uv0=(0,1.0)   uv1=(1.0,1.0)
+行 248  tex create id=14 128x128 ms=0 t=62.536
+行 249  draw#14 texid=15  uv0=(0,0.688) uv1=(0,0.453)     U 恒为 0 → 1px 竖条
+行 251  diff#66  changed=1300/1300  rgba 54534bff→6c6a5cfa  worst(100,172) 666b6d→020202
+```
+
+两次翻转间隔约 **5.1 s**，两态颜色与 log209 完全一致（`(100,172)`、`020202`/`666b6d`、delta=107）。
+
+### 重要：一轮判读错误的更正（避免重复）
+
+我曾误判"log211 的贴图尺寸从 `120x90 fmt=99` 变成 `128x128 fmt=100`，疑似回归"。
+**这是把两个不同层级的诊断混为一谈**：
+
+| 日志行 | 来源 | tex#6 / id=6 |
+| --- | --- | --- |
+| `[m3g] tex#N h=N WxH fmt=F` | Java 侧 `Image2D.getTextureHandle()`，`Image2D` 自身字段 | `120x90 fmt=99`（RGB） |
+| `gl3d tex create id=N WxH` | C 侧 `vita_gl3d_texture_create()`，**NPOT 补齐后**的尺寸 | `128x128` |
+
+`120x90 -> 128x128` 正是 v04.61/v04.83 的 NPOT 补齐，**完全正确**。两轮 log209/log211 的
+`tex#` 输出逐条一致，不存在回归，也没有未记录的改动。
+
+**判读规矩**：`tex#` = 资源原尺寸（Java 侧），`gl3d tex` = GPU 上传尺寸（已补齐）。
+两者不要直接对比，先做 `next_pow2()` 换算。
+
+### 仍待查清
+
+那条 `U=0` 的 1px 竖条是什么。它用新贴图画在探针区域之上，整条覆盖 1300 像素，
+是翻转的直接执行者。下一步应在 `Renderer.drawMesh` 里对 `nv==6 && u 恒等` 的
+submesh 打印 mesh 句柄与 Appearance，确认它属于哪个节点。
+
+## 2026-11-23 v04.95：JIT 调用触发编译的热度门槛
+
+- `Compiler.cpp` 的 Vita 解释器日志扫描只为同一采样窗口内出现至少两次的方法设置调用触发的编译入口，并跳过已设置该入口的方法。沿用既有解释器进入日志，不保存额外的方法对象引用。tick 直接编译、OSR、续编及 4 ms / 2 ticks 调度保持原路径。
+- `process_compilation_queue` 的外层计时已包含内联队列处理，仅在外层记录编译耗时和次数。若旧日志发生过内联，旧计时可能重复计入其中一部分，需结合实际帧间隔评估优化效果。
+- VM 重编成功。宿主测试覆盖一次进入、重复进入、已安排、不可编译、满采样窗口和嵌套计时。以 log211 的 JIT 帧窗口作为真机对照。
+
+## 2026-11-23 v04.94 新增 `fquad#` 探针：识别"U/V 恒定 6 顶点竖条"属于哪个节点
+
+**产物**：`vita-port/out/vpk/midp_vita_v04.94.vpk`，FP 闸门全绿。**未在真机运行。**
+
+### 为什么加
+
+log209/log211 的桌边翻转（1300/1300 像素）前，必定出现两条 `nv=6` 的 draw，
+第二条 **U 坐标恒定**（`uv0=(0,0) uv1=(0,0.453)`）。这类 quad 只采样贴图的单列，
+画出来是 1px 宽的竖条，横跨探针采样区，所以整块一起变色。
+
+`nv==6` 本身不足以识别它——背景 quad 也是 6 顶点。因此按"某条 texcoord 轴是否恒定"
+区分，并打印足以判断它身份的字段。
+
+### 输出格式（`Renderer.drawMesh`，仅主视口 `vpDrawH != 140`）
+
+```
+fquad#N mesh=<hash> sub=<i> of=<n> layer=<L> tex=<handle> slot=<s> env=<E> clamp=<C>
+        uvFix=U|V uv0=.. uv1=.. uv2=.. nv=6 idx=<n> cull=<c> blend=<b> dt=<t> dw=<w>
+```
+
+判读：
+
+- `uvFix=U` → u 恒定，竖条；`uvFix=V` → v 恒定，横条
+- `slot`（bit0-15）对应 `gl3d draw#N ... texid=` ，可与 C 侧日志交叉对照
+- `env`（bit19-21）是 texenv 模式，`clamp`（bit17-18）是 wrap
+- `sub` / `of` / `layer` 说明它是某个 Mesh 的第几个 submesh；若 `of=1` 且
+  `layer=0`，基本就是独立对象（遮罩/UI），不是场景模型的一部分
+- 上限 16 条，够覆盖一轮
+
+### 构建陷阱（本轮实际踩到，务必记住）
+
+**只跑 `vita-port/build.sh`（不带参数）不会重建 ROM，Java 侧改动不会生效。**
+
+我第一次构建后 `fquad#` 在 ELF 里检索为 0，因为默认目标只做链接+打包。
+正确做法：
+
+```
+cd vita-port && ./build.sh midp
+```
+
+日志里必须看到 `==> Rebuilding phoneme-midp (build_vita.sh)...`。
+`jsr184` 的类（`Renderer`/`Image2D`/`M3gReader` 等）是通过
+`phoneme-midp/build_vita.sh` 的 `JSR_184_DIR` 进 ROM 的，**不走 `jsr_src` 白名单**
+（`build_nokia_stubs.sh` 的 `JSR_PKGS` 里没有 m3g，那是可选的 location/sensor/bt/vodafone）。
+
+校验方法（Java 字符串在 ROM 里是 UTF-16，`strings` 抓不到）：
+
+```python
+b = open('vita-port/build/cmake/midp_vita','rb').read()
+print(b.count('fquad#'.encode('utf-16-be')))   # 期望 1
+```
+
+同理，`gl3d tex` / `gl3d diff` 是 C 侧探针，用纯 `strings` 就能查到。
+
+## 2026-11-24 log212 判读：`fquad#` 探针条件写错（用了 vb.numVertices 而非 idx.length），已修
+
+**产物**：`vita-port/out/vpk/midp_vita_v04.96.vpk`，Build successful。**未在真机运行。**
+
+### log212 事实
+
+- 版本 **v04.95**，两轮（JIT 轮 `policy=2`、解释器轮 `policy=0`），无截图。
+- `gl3d diff#` 343 条、`gl3d tex` 67 条，**`fquad#` 0 条**。
+- C 侧确实有 `nv=6` 的 draw：`draw#12/#15/#16/#17/#18`，其中
+  `draw#15 uv0=(0,0.453) uv1=(0,0.6875)`、`draw#18 uv0=(0,0) uv1=(0,0.453)`
+  —— U 恒定，正是要找的竖条。
+
+### 探针为什么一条都没出
+
+v04.94 的守卫写的是 `n == 6`，而 `n` 是 **`vb.numVertices`**；C 侧日志里的 `nv=`
+是它**实际提交的顶点数**，即索引展开后的 `idx.length`（`m3g_native.c`：
+`n = nidx`，`expand_by_index()` 成功后生效）。
+
+一个 quad 是 **4 顶点 / 6 索引**，所以 `n == 6` 永远不成立 → 探针从不触发。
+
+**修法（v04.96）**：守卫改为 `idx.length == 6`。
+同时把 UV 恒定判断从硬编码索引 `uv[0]/[2]/[4]/[6]/[8]/[10]`（要求 n>=6，
+对 4 顶点 quad 会越界读）改为按真实顶点数循环：
+
+```java
+boolean uFixed = (uv != null && n >= 2);
+boolean vFixed = (uv != null && n >= 2);
+int vtx;
+for (vtx = 1; uv != null && vtx < n && vtx*2+1 < uv.length; vtx++) {
+    if (uv[vtx*2]     != uv[0]) uFixed = false;
+    if (uv[vtx*2 + 1] != uv[1]) vFixed = false;
+}
+```
+
+`for` 的循环变量在外部声明，因为本仓库 Java 用 `-source 1.3` 编译
+（`vita-port/build_jar.sh`），不支持 for-init 声明。
+
+### 判读规矩（新增）
+
+**C 侧 `nv=` ≠ Java 侧 `n`（`vb.numVertices`）。** 前者是展开后的索引数，
+后者是顶点数组长度。跨层对齐条件时必须用 `idx.length`，不能用 `n`。
+这是继"`tex#` 是资源原尺寸、`gl3d tex` 是补齐后尺寸"之后，第二个跨层字段混淆点。
+
+### 下次真机要看的
+
+`fquad#` 与 `gl3d diff#` 的行序，重点：
+
+- `fquad#` 的 `slot` 是否等于翻转前那次 `gl3d draw#N` 的 `texid`
+- `sub` / `of` / `layer`：`of=1 && layer=0` → 独立对象（遮罩/UI），闪烁属游戏逻辑；
+  是某个大 Mesh 的 submesh → UV 或节点变换问题
+
+## v04.97 硬件 present 分段计时
+
+`vita_gl3d.c`、`vita_3d.c`、`vita_perf.c` 及对应头文件沿用 GL 计时预算，
+每 20 次有效硬件 present 在 `crumb.log` 输出一行 `gl3d present split`，共 6 窗。
+`us_sum` 是同一窗口的微秒总和，除以 `samples` 得每帧均值。
+
+- `readback`：原后端返回的 `glReadPixels` 区间。
+- `diff`：帧差取证调用，含区域扫描及其同步日志。帧差配置和预算保持原样。
+- `copy`：整面逐行翻转拷贝。
+- `gl_report`：每窗末尾的 framebuffer 分类和原有 GL 统计日志。
+- `frame_stats`：3D 帧间隔统计，含本窗口内触发的 `perf.log` 格式化和写盘。
+
+新增汇总行的写盘在计时之后。`frames=120` 的末帧仍计入完整的 `frame_stats`，
+之后仅继续已有诊断。VitaSDK 交叉编译三个改动的对象通过，并在 GL 对象中确认新格式。
+`vita-port/build.sh` 因缺少 `phoneme-cldc/build/vita_arm/dist/lib/libcldc_vm.a`
+停在依赖检查，未生成 v04.97 VPK，也未采集真机耗时。
+
+## v04.97 之后：`phoneme-cldc` 目录误删后的恢复记录
+
+**背景**：整个 `phoneme-cldc` 目录被误删，其中若干改动尚未提交。目录本身是仓库跟踪的
+（1172 个条目），但未提交的工作和新文件只能从别处找回。
+
+### 恢复来源与判定方法
+
+`git restore -- phoneme-cldc/` 恢复全部已提交内容（1171 文件 + 1 符号链接
+`src/vm/cpu/c/AsmStubs_c.s`）。未提交部分从 **VS Code 本地历史**
+（`~/.vscode-server/data/User/History`）恢复，共覆盖 47 个 `phoneme-cldc` 文件。
+
+**判定分界点 = HEAD 提交时间 `2026-11-07 01:30`**（`ed8527e`）。`PROJECT_MEMORY.md`
+在本轮工作开始时记录"工作区 clean、宏值 true/1"，即那一刻磁盘 == HEAD。因此：
+
+- 历史快照**晚于**该时间 → 误删前未提交的真实工作，恢复；
+- 历史快照**早于**该时间 → 当时已主动删除的旧调试代码（`v02.42` QUEUE-OP ring、
+  `v03.18` jar handle 计数探针、`v04.5x` 各种中间态），**不恢复**，否则会倒退。
+
+**注意：不能用"快照=HEAD 说明当前文件是最新的"来跳过判定。** `CodeGenerator_arm.cpp`
+与 `Oop.hpp` 的历史快照恰好等于 HEAD（`git hash-object` 相同），但两者在
+`branching` 之后又被改过（`v04.79~v04.80` 的 JIT double 字序），
+因此必须逐个比对内容与 HEAD 提交时间，不能只看 hash 相同与否。
+
+### 恢复的 14 个文件
+
+修改（11，`git status` 显示 ` M`）：
+
+| 文件 | 对应工作 |
+|---|---|
+| `build/vita_arm/vita_arm.cfg` | `MSW_FIRST_FOR_DOUBLE := false`（v04.80）、host stub 规则、`EXE_OBJS` |
+| `src/vm/cpu/arm/CodeGenerator_arm.cpp` | v04.66 JIT FP 适配器调用 + v04.79/80 字序 |
+| `src/vm/cpu/arm/Disassembler_arm.cpp` | v04.67 VFPv3 助记符输出 |
+| `src/vm/os/vita/vita_fp_overlay.S` | v04.80 高低字方向修正 |
+| `src/vm/os/vita/vita_kni_fp_overlay.S` | `vmov r1,r0,d0` 方向修正 |
+| `src/vm/share/ROM/ROM.cpp` | ROM 相关改动 |
+| `src/vm/share/compiler/BytecodeCompileClosure.cpp` | v04.75 JIT 字段诊断 |
+| `src/vm/share/compiler/Compiler.cpp` | v04.87 / v04.95 JIT 热度门槛 |
+| `src/vm/share/handles/ConstantPool.hpp` | v04.77/80 双字序读取 |
+| `src/vm/share/handles/Oop.hpp` | `double_field` VITA 分支 |
+| （`Method.cpp` 快照与 HEAD 相同，实际无需改动） | — |
+
+新增（3，`??`）：`src/vm/os/vita/loopgen_host_stubs.cpp`、`patch_jit_fp.sh`、
+`vita_fp_jit_adapters.S`。
+
+### 恢复后必须补的两处（否则构建失败）
+
+1. **`loopgen_host_stubs.c` → `.cpp`**。VS Code 历史里只有 `.c` 版本（11-07
+   11:12），而恢复出的 `vita_arm.cfg` 的两条规则都已写成 `%.cpp`。`jvm.make` 的
+   `VPATH_PATTERNS` 不含 `%.c`，`src/vm/os/vita` 也不在 vpath 里，所以 `.c` 版本
+   在 target 阶段**没有编译规则**，链接报 `No rule to make target
+   'loopgen_host_stubs.o', needed by '../bin/cldc_vm_r'`，对象数停在 28。
+   `PROJECT_MEMORY.md` 的 v04.67 一节已记过这个结论（"改为 `.cpp`"），历史快照停在
+   改名前，所以恢复时按记录改名。
+
+2. **`build/share/bin/linux_x86_64/preverify`**（宿主工具，未跟踪、也随目录丢失）。
+   少它时宿主阶段报 `No rule to make target '.../build/share/bin/linux_x86_64/preverify'`。
+   `linux_i386/preverify` 在本机 x86_64 上可直接运行，复制过去即可。
+
+### 顺带重建的构建产物（均在 .gitignore 内，不入库）
+
+`phoneme-cldc/{loopgen,romgen,tools,dist,target}` 全部随目录消失，跑
+`./rebuild_vm.sh tools` 重建；`build/vita_arm/romgen/app` 目录也要手工 `mkdir`
+（链接输出路径）。`dist/lib/libcldc_vm.a` 因为不存在，`pack_lib` 的
+`[ -f $L ] || die` 会直接失败，需先按 `VM_BUILD.md` Step 4 的清单手工 `ar r`
+建一份基线（22 成员），之后 `rebuild_vm.sh` 正常收尾（23 成员）。
+
+### 验证结果
+
+- `./rebuild_vm.sh` **exit=0**，`== 36 ARM objects OK ==`，`== library packed: 23
+  members ==`。
+- 四个 overlay 文件全部通过 `arm-vita-eabi-gcc -c` 汇编，`patch_jit_fp.sh` 通过
+  `bash -n`，`loopgen_host_stubs.cpp` 通过 `-fsyntax-only`。
+- 库符号检查：`jvm_d2i` / `jvm_f2i` / `jvm_fast_globals` / `jvm_dadd_isoft` /
+  `jvm_dadd_jit` 各恰好 1 份；`_rom_linkcheck_mffd_false` 单一定义，证明恢复的
+  `MSW_FIRST_FOR_DOUBLE := false` 与编译旗标一致。
+- `git diff --check` 无空白错误；三个新文件未被 `.gitignore` 屏蔽。
+
+### 已知遗留
+
+- `target/release` 里 `../../loopgen/app/loopgen` 的链接仍失败（`undefined
+  reference to _current_thread / vita_splash_*`）。这是 `jvm.make` 在
+  `IsLoopGen=true + IsTarget` 组合下用 **ARM 链接器**去链宿主工具的结构问题，
+  **与本次恢复无关**（`rebuild_vm.sh` 对该条本就带 `|| true`，交付物是 `.a`）。
+  未在本轮修，因为它不属于误删范围。
+- 恢复范围受 VS Code 历史覆盖限制（47 个文件）。若还有其他被删的未提交文件从未在
+  编辑器里打开过，则无法从历史找回；目前未发现仓库脚本引用到缺失文件
+  （对 `rebuild_vm.sh`、`vita-port/build.sh`、`CMakeLists.txt`、`tools/*.sh`
+  做过引用检查）。
+
+### 追加排查：又找到两个被"陈旧 class"掩盖的缺失
+
+上报"还有没有其他被误删的"之后又查出两处，都是**源码缺失但构建仍然绿**，比直接编译
+失败危险得多。记下方法，以后同类问题照这个顺序查。
+
+#### 1. `jsr184/.../m3g/Renderer.java`（11-24 版，已恢复）
+
+`Camera.bindProjection`、`Graphics3D`、`Fog` 三处仍在调用 `Renderer`。文件被删后
+源码已经编不过，但 `build/vita_arm/classes/javax/microedition/m3g/Renderer.class`
+（11-24 15:22，49144 B）还在，javac 走 classpath、romizer 走 classes 目录，
+两边都吃旧产物，所以构建一直是绿的。
+
+判定证据：单编源码立刻 `cannot find symbol: variable Renderer`；而历史快照
+103621 B 与那个 `.class` 的时间、体量完全吻合。恢复后比 HEAD 多 481 行，是
+v04.5x~v04.97 的实际工作，不是回退。
+
+#### 2. `jsr75/.../jsr075/Initializer.java`（已恢复 + 补进构建清单）
+
+`JSRInitializer.init()` **无条件**调用 `com.sun.midp.jsr075.Initializer.init()`：
+
+- `.jpp` 里的 `// #ifdef ENABLE_JSR_75` 是预处理指令，本仓库的
+  `preprocess_jpp.py` 的 `DEFINES` 是空的 → 指令行被剥掉、**调用体保留**。
+  `javap -c com.sun.midp.jsr.JSRInitializer` 确认：
+  `invokestatic com/sun/midp/jsr075/Initializer.init:()V`。
+- `jsr75/build/cldc_application/subsystem.gmk` 的
+  `SUBSYSTEM_JSR_75_JAVA_FILES` 漏了这个文件（HEAD 就漏，v02.54 加 jsr75 时漏的）。
+- 一个 **2026-10-14 的陈旧 `Initializer.class`**（217 B）在 `classes/` 里同时满足
+  javac 与 romizer，于是缺口完全不可见。
+
+把陈旧 class 移走后复现真故障：
+
+```
+java.lang.ClassNotFoundException: com/sun/midp/jsr075/Initializer
+Uncaught exception: java.lang.ClassNotFoundException: ...
+```
+
+**而 `build_vita.sh` 仍然 exit=0** —— 也就是说这个雷只在真机 romize 时才炸。
+恢复的是空实现（按设计就该是空的：`FileSystemRegistryImpl` 惰性探测根目录），
+并补进 `SUBSYSTEM_JSR_75_JAVA_FILES`，让干净树也能带上它。
+
+#### 关键教训：`build/vita_arm/classes` 从不清空 = 每次构建都在赌产物比源码新
+
+`build_vita.sh` / `build.sh` 都不删 `classes/`，make 的依赖只比时间戳。源码文件被
+删掉时，对应的 class 反而因为"没人再更新它"而永久存活，**掩盖任何源码级缺失**。
+两个案子都是这么藏住的。
+
+排查套路（按可信度递增）：
+
+1. `git status --short | grep '^ *D'` —— 只覆盖**已跟踪**文件。
+2. 扫 VS Code 本地历史（`~/.vscode-server/data/User/History`），找"历史有、磁盘无"。
+   本轮 15 个候选里 2 个是真缺失，其余是废弃文件或归档分支遗留（见下表）。
+3. **清空 `phoneme-midp/build/vita_arm/{classes/, classes.zip}` 从零重编** —— 决定性。
+   本轮结果：986 class、1092 zip 条目、0 编译错误、0 异常，jsr075 9 个 / m3g 33 个。
+   ⚠ 只删 `classes/` 不够：make 会说 "no need to recompile .java files" 然后
+   exit=0，必须**连 `classes.zip` 一起删**才会真正重编。这是本轮差点误判成"没问题"
+   的地方。
+
+#### 判定为不需恢复的（避免下次重复调研）
+
+| 文件 | 理由 |
+|---|---|
+| `tmp_pm_467.md`、`tmp_pm_466.md`、`tmp_pm_section.md` | 临时草稿 |
+| `vita-port/src/vita_mp3.h` | 无任何引用；`vita_mp3.c` 已改用 `minimp3.h` + `vita_pcm_dec.h` |
+| `vita-port/build_arith_jar.sh`、`midlets/ArithTest.java`、`ab/launch.cfg.arith` | 无引用 |
+| `phoneme-midp/build/vita_arm/build_pcsl_multimedia.sh` | 无引用，且只在归档分支 |
+| `debug/notes/log77_verdict.md`、`log78_verdict.md` | 只在 `archive-v02.54-wip` / `a462fbc` |
+| `debug/tools/note_dump.py`、`tty_dump.py` | 无引用 |
+| `jsr184/build/cldc_application/subsystem.gmk` | 误报；实际用的是 `jsr184/build/subsystem.gmk`（存在） |
+
+#### 交叉检查脚本（可复用）
+
+- `/tmp/find_missing.py`：扫历史找"历史有、磁盘无"。
+- import 交叉检查：本仓库自有前缀（`com.sun.midp./com.sun.cldc./com.sun.m3g./com.sun.j2me.`）
+  下既无源码也无 class 的内部 import = 0。
+- "classes 里的类是否有对应源码"这个检查**噪音太大**（536 个命中，多数是
+  `phoneme-midp/src` 的 `.jpp` 模板和厂商 API 路径映射不同），不要用它下结论，
+  以第 3 步的从零重编为准。
