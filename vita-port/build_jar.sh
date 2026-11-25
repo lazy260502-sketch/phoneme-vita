@@ -27,7 +27,8 @@ javac -source 1.3 -target 1.3 \
     "$SRC_DIR/CanvasTest.java" \
     "$SRC_DIR/InputTest.java" \
     "$SRC_DIR/ToneTest.java" \
-    "$SRC_DIR/M3GTest.java"
+    "$SRC_DIR/M3GTest.java" \
+    "$SRC_DIR/NativeCallTest.java"
 
 echo "Preverifying classes..."
 rm -rf "$BUILD_DIR/preverified"/*
@@ -66,3 +67,70 @@ NORMALIZE
 
 echo "JAR created at: $BUILD_DIR/jar/Hello.jar"
 ls -la "$BUILD_DIR/jar/Hello.jar"
+
+# ---------------------------------------------------------------------------
+# Standalone NativeCallTest.jar (v04.61)
+#
+# Hello.jar bundles five MIDlets, so running the native-call benchmark through
+# it means picking the right entry from the launcher menu and reading a log
+# that also contains whatever else ran. The JIT-vs-interpreter comparison needs
+# two runs of exactly ONE MIDlet with nothing else in between, so it gets its
+# own jar. Point launch.cfg at it:
+#
+#   ux0:/data/J2ME00001/NativeCallTest.jar
+#   NativeCallTest
+#   portrait
+#   jit=0        # first run: interpreter baseline
+#   (then change to jit=2 and run again)
+#
+# The single jar keeps the two runs comparable: same class, same bytecode, only
+# the UseCompiler flag differs.
+# ---------------------------------------------------------------------------
+echo "Building standalone NativeCallTest.jar..."
+STANDALONE_DIR="$BUILD_DIR/standalone"
+rm -rf "$STANDALONE_DIR"
+mkdir -p "$STANDALONE_DIR/classes" "$STANDALONE_DIR/preverified"
+
+javac -source 1.3 -target 1.3 \
+    -bootclasspath "$BOOTCP" \
+    -d "$STANDALONE_DIR/classes" \
+    "$SRC_DIR/NativeCallTest.java" || {
+    echo "ERROR: NativeCallTest.java did not compile"
+    exit 1
+}
+
+"$PREVERIFY" \
+    -classpath "$BOOTCP" \
+    -d "$STANDALONE_DIR/preverified" \
+    "$STANDALONE_DIR/classes" || {
+    echo "ERROR: preverify failed for NativeCallTest"
+    exit 1
+}
+
+( cd "$STANDALONE_DIR/preverified" && \
+  jar cfm "$BUILD_DIR/jar/NativeCallTest.jar" \
+      "$SRC_DIR/NativeCallTest.MF" *.class )
+
+# Same non-streamed normalisation as Hello.jar above: phoneME's JarFileParser
+# re-derives offsets from the central directory and mishandles streamed local
+# headers (v01.15/01.16: identical code, 8 bytes of different deflate output,
+# ClassNotFoundException for every class). Keep the two jars identical in this
+# respect so a failure cannot be blamed on the packaging.
+python3 - "$BUILD_DIR/jar/NativeCallTest.jar" <<'NORMALIZE'
+import sys, zipfile, shutil, os
+path = sys.argv[1]
+tmp = path + '.norm'
+with zipfile.ZipFile(path) as zin, \
+     zipfile.ZipFile(tmp, 'w', zipfile.ZIP_DEFLATED) as zout:
+    for info in zin.infolist():
+        if info.filename.endswith('/'):
+            continue
+        zi = zipfile.ZipInfo(info.filename, date_time=(2000, 1, 1, 0, 0, 0))
+        zi.compress_type = zipfile.ZIP_DEFLATED
+        zi.external_attr = info.external_attr
+        zout.writestr(zi, zin.read(info.filename))
+shutil.move(tmp, path)
+print('normalized (non-streamed, no dir stubs):', path, os.path.getsize(path), 'bytes')
+NORMALIZE
+
+ls -la "$BUILD_DIR/jar/NativeCallTest.jar"
