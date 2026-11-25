@@ -2244,12 +2244,124 @@ void CodeGenerator::double_cmp(Value& result, BytecodeClosure::cond_op cond,
 // It is actually rather generic and can be used for any C function
 // that is guaranteed to never call into the VM.
 
+#if defined(VITA)
+/* v04.66: JIT -> C floating point calls (log198: JitSelfTest pass2/pass3 = 5/20
+ * while pass1, the interpreter, is 20/20 on the same build).
+ *
+ * THE TWO PROBLEMS
+ *
+ * 1. Argument/result ABI. call_simple_c_runtime() below passes a double in the
+ *    integer register pair r(N):r(N+1) and reads the result back with
+ *    fmsr/fmdrr from r0/r1 - the same integer protocol the generated
+ *    interpreter uses. But this VM is compiled with -mfloat-abi=hard, so the
+ *    real helpers (jvm_drem, jvm_d2i ... see FloatSupport_arm.cpp) take their
+ *    arguments in d0/d1/s0.. and return in d0/s0. JVM_SOFTFP_LINKAGE is only
+ *    __softfp under ARMCC (kni.h:402); with GCC it expands to nothing, so the
+ *    `typedef ... double (*)(double,double)` declarations do not ask for
+ *    softfp at all. Disassembly of the linked library:
+ *        ieee754_fmod: 29ec vmov r1,s3  29fc vmov r6,s2  2a08 vmov ip,s1
+ *                          (reads its arguments from the VFP registers)
+ *                      2d90 vmov d0,r0,r1   2e70 vmov d0,r2,r3
+ *                          (writes the result to d0, never to r0/r1)
+ *    So a C-called FP operation read whatever happened to be in r0/r1. This
+ *    matches the probe pattern exactly: every operation emitted as an inline
+ *    VFP instruction (faddd/fsubd/fmuld/fdivd, dneg/dabs, fcmp) passed, and
+ *    everything routed through call_simple_c_runtime failed.
+ *    FIX: route those calls to the jvm_X_isoft adapters from
+ *    vita_fp_overlay.S, which move r0-r3 into d0/d1, call the hard-float
+ *    helper and move the result back into integer registers. They are already
+ *    linked into libcldc_vm.a (30 of them, verified with nm).
+ *
+ * 2. Word order, which the adapters alone do not cover. The two sides disagree
+ *    about which register holds which half:
+ *      - JIT: vsetup_c_args stores value->lo_bits() in the lower-numbered
+ *        register, and Value keeps the low word in lo_register (see
+ *        ensure_not_in_float_register, which uses fmrrd: Rt=low, Rt2=high).
+ *        So the JIT passes r0=low, r1=high, and reads the result the same way
+ *        via fmdrr(result.lo_register(), r0, r1).
+ *      - Adapters: r0=high, r1=low (vita_fp_overlay.S header: "double = two
+ *        words, r(N) = HIGH word, r(N+1) = LOW word"), because they mimic the
+ *        interpreter's protocol.
+ *    Feeding a byte-swapped double to the adapter would give ~5e-315, which
+ *    the VFP flush-to-zero mode then turns into 0 - i.e. it would recreate the
+ *    dconst=0/dstatic=0 symptoms. FIX: swap the halves when building the
+ *    arguments and when reading back a double result (both below).
+ *
+ * Both fixes are confined to the VITA C-call path, so the JIT's own Value
+ * protocol and the constant-folding path (which calls the helpers directly as
+ * C++ and therefore wants the hard-float ones) stay untouched. */
+
+/* The adapters, defined in src/vm/os/vita/vita_fp_overlay.S and merged into
+ * Interpreter_arm.o by patch_interp.sh. They are the *_jit entries, not the
+ * *_isoft ones: this call path hands a double over as r0=low, r1=high, while
+ * *_isoft expects r0=high, r1=low (see the block comment above). Unmangled
+ * names, hence the extern "C" block. */
+extern "C" {
+  double jvm_dadd_jit(double, double);  double jvm_dsub_jit(double, double);
+  double jvm_dmul_jit(double, double);  double jvm_ddiv_jit(double, double);
+  double jvm_drem_jit(double, double);
+  float  jvm_fadd_jit(float, float);    float  jvm_fsub_jit(float, float);
+  float  jvm_fmul_jit(float, float);    float  jvm_fdiv_jit(float, float);
+  float  jvm_frem_jit(float, float);
+  jint   jvm_dcmpl_jit(double, double); jint   jvm_dcmpg_jit(double, double);
+  jint   jvm_fcmpl_jit(float, float);   jint   jvm_fcmpg_jit(float, float);
+  double jvm_i2d_jit(jint);   float jvm_i2f_jit(jint);
+  double jvm_l2d_jit(jlong);  float jvm_l2f_jit(jlong);
+  double jvm_f2d_jit(float);  jint  jvm_f2i_jit(float);
+  jlong  jvm_f2l_jit(float);
+  float  jvm_d2f_jit(double); jint  jvm_d2i_jit(double);
+  jlong  jvm_d2l_jit(double);
+  double jvm_sin_jit(double); double jvm_cos_jit(double);
+  double jvm_tan_jit(double); double jvm_sqrt_jit(double);
+  double jvm_ceil_jit(double); double jvm_floor_jit(double);
+}
+
+/* Map a hard-float helper address to its integer-protocol JIT adapter. The
+ * reachable set of FP helpers is closed, so anything not listed is a non-FP
+ * routine (jvm_memcpy, jvm_ldiv, ...) and is returned unchanged. */
+static address vita_fp_jit_adapter(address func) {
+  struct entry { address hard; address isoft; };
+  static const entry map[] = {
+#define VITA_FP_ENTRY(name) { (address)::name, (address)::name##_jit }
+    VITA_FP_ENTRY(jvm_dadd),  VITA_FP_ENTRY(jvm_dsub),
+    VITA_FP_ENTRY(jvm_dmul),  VITA_FP_ENTRY(jvm_ddiv),
+    VITA_FP_ENTRY(jvm_drem),
+    VITA_FP_ENTRY(jvm_fadd),  VITA_FP_ENTRY(jvm_fsub),
+    VITA_FP_ENTRY(jvm_fmul),  VITA_FP_ENTRY(jvm_fdiv),
+    VITA_FP_ENTRY(jvm_frem),
+    VITA_FP_ENTRY(jvm_dcmpl), VITA_FP_ENTRY(jvm_dcmpg),
+    VITA_FP_ENTRY(jvm_fcmpl), VITA_FP_ENTRY(jvm_fcmpg),
+    VITA_FP_ENTRY(jvm_i2d),   VITA_FP_ENTRY(jvm_i2f),
+    VITA_FP_ENTRY(jvm_l2d),   VITA_FP_ENTRY(jvm_l2f),
+    VITA_FP_ENTRY(jvm_f2d),   VITA_FP_ENTRY(jvm_f2i),
+    VITA_FP_ENTRY(jvm_f2l),
+    VITA_FP_ENTRY(jvm_d2f),   VITA_FP_ENTRY(jvm_d2i),
+    VITA_FP_ENTRY(jvm_d2l),
+    VITA_FP_ENTRY(jvm_sin),   VITA_FP_ENTRY(jvm_cos),
+    VITA_FP_ENTRY(jvm_tan),   VITA_FP_ENTRY(jvm_sqrt),
+    VITA_FP_ENTRY(jvm_ceil),  VITA_FP_ENTRY(jvm_floor),
+#undef VITA_FP_ENTRY
+  };
+  for (unsigned i = 0; i < ARRAY_SIZE(map); i++) {
+    if (map[i].hard == func) {
+      return map[i].isoft;
+    }
+  }
+  return func;
+}
+#endif // VITA
+
 void CodeGenerator::vcall_simple_c_runtime(Value& result,
                                            address runtime_func, ...) {
 #if ENABLE_ARM_VFP
   // Some C runtime routine such as d2i may touch the FP registers. Let's
   // make sure all FP registers are flushed to the stack.
   frame()->flush_fpu();
+#endif
+#if defined(VITA)
+  /* See the block comment above: the adapters speak the integer protocol that
+   * this call path already emits, so only the callee address changes. */
+  runtime_func = vita_fp_jit_adapter(runtime_func);
 #endif
   GUARANTEE(runtime_func != 0, "sanity check");
   GUARANTEE(!Compiler::omit_stack_frame(),

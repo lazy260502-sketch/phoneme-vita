@@ -43,12 +43,12 @@
         .global \name\()_isoft
         .type   \name\()_isoft, %function
 \name\()_isoft:
-        vmov    d0, r1, r0          @ a  (Dd = Rt(low word), Rt2(high word))
-        vmov    d1, r3, r2          @ b
+        vmov    d0, r0, r1
+        vmov    d1, r2, r3
         push    {r4, lr}
         bl      \name
         pop     {r4, lr}
-        vmov    r1, r0, d0          @ r0 = high, r1 = low
+        vmov    r0, r1, d0
         bx      lr
         .size   \name\()_isoft, .-\name\()_isoft
         .endm
@@ -71,8 +71,8 @@
         .global \name\()_isoft
         .type   \name\()_isoft, %function
 \name\()_isoft:
-        vmov    d0, r1, r0
-        vmov    d1, r3, r2
+        vmov    d0, r0, r1
+        vmov    d1, r2, r3
         push    {r4, lr}
         bl      \name
         pop     {r4, pc}
@@ -95,11 +95,11 @@
         .global \name\()_isoft
         .type   \name\()_isoft, %function
 \name\()_isoft:
-        vmov    d0, r1, r0
+        vmov    d0, r0, r1
         push    {r4, lr}
         bl      \name
         pop     {r4, lr}
-        vmov    r1, r0, d0
+        vmov    r0, r1, d0
         bx      lr
         .size   \name\()_isoft, .-\name\()_isoft
         .endm
@@ -131,7 +131,7 @@
 jvm_i2d_isoft:
         vmov    s0, r0
         vcvt.f64.s32 d0, s0
-        vmov    r1, r0, d0          @ r0 = high, r1 = low
+        vmov    r0, r1, d0
         bx      lr
 
         .global jvm_i2f_isoft
@@ -147,13 +147,13 @@ jvm_i2f_isoft:
 jvm_f2d_isoft:
         vmov    s0, r0
         vcvt.f64.f32 d0, s0
-        vmov    r1, r0, d0
+        vmov    r0, r1, d0
         bx      lr
 
         .global jvm_d2f_isoft
         .type   jvm_d2f_isoft, %function
 jvm_d2f_isoft:
-        vmov    d0, r1, r0
+        vmov    d0, r0, r1
         vcvt.f32.f64 s0, d0
         vmov    r0, s0
         bx      lr
@@ -166,7 +166,7 @@ jvm_l2d_isoft:
         push    {r4, lr}
         bl      jvm_l2d             @ jlong in r0:r1 -> d0
         pop     {r4, lr}
-        vmov    r1, r0, d0
+        vmov    r0, r1, d0
         bx      lr
 
         .global jvm_l2f_isoft
@@ -189,7 +189,7 @@ jvm_f2l_isoft:
         .global jvm_d2l_isoft
         .type   jvm_d2l_isoft, %function
 jvm_d2l_isoft:
-        vmov    d0, r1, r0
+        vmov    d0, r0, r1
         push    {r4, lr}
         bl      jvm_d2l
         pop     {r4, pc}
@@ -201,7 +201,7 @@ jvm_d2l_isoft:
         .global jvm_d2i
         .type   jvm_d2i, %function
 jvm_d2i:
-        vmov    r1, r0, d0          @ r0 = high word, r1 = low word
+        vmov    r0, r1, d0
         b       jvm_d2i_isoft
         .size   jvm_d2i, .-jvm_d2i
 

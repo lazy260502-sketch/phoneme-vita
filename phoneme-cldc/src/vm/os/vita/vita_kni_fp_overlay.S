@@ -37,6 +37,6 @@ Java_java_lang_Float_intBitsToFloat:
 Java_java_lang_Double_longBitsToDouble:
         push    {r4, lr}
         bl      Java_java_lang_Double_longBitsToDouble_c
-        vmov    r1, r0, d0          @ r0 = high word, r1 = low word
+        vmov    r0, r1, d0
         pop     {r4, pc}
         .size   Java_java_lang_Double_longBitsToDouble, .-Java_java_lang_Double_longBitsToDouble

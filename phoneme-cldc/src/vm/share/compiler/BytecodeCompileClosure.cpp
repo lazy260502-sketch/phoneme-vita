@@ -1168,6 +1168,31 @@ void BytecodeCompileClosure::get_static(int index JVM_TRAPS) {
 
 #endif //ENABLE_ISOLATES
 
+#if defined(VITA) && ENABLE_ISOLATES
+  if (kind == T_DOUBLE) {
+    static unsigned vita_double_samples = 0;
+    Symbol::Raw vita_class_name = klass().name();
+    const char vita_probe_name[] = "com/sun/m3g/JitSelfTest";
+    if (vita_double_samples < 24 &&
+      TaskMirrorDesc::is_initialized_mirror(klass().task_mirror_desc()) &&
+        vita_class_name().length() == sizeof(vita_probe_name) - 1 &&
+        memcmp(vita_class_name().base_address(), vita_probe_name,
+               sizeof(vita_probe_name) - 1) == 0) {
+      TaskMirror::Raw vita_mirror = klass().task_mirror();
+      if (vita_mirror.not_null() &&
+          offset >= TaskMirror::header_size() &&
+          offset + 2 * (int)sizeof(jint) <=
+              TaskMirror::header_size() + klass().static_field_size()) {
+        vita_double_samples++;
+        tty->print_cr("[jitraw] getstatic class=%d offset=%d bci=%d words=%08x,%08x",
+                      class_id, offset, bci(),
+                      (unsigned)vita_mirror().int_field(offset),
+                      (unsigned)vita_mirror().int_field(offset + sizeof(jint)));
+      }
+    }
+  }
+#endif
+
   // Create a value for the result
   Value result(kind);
 #if ENABLE_ISOLATES

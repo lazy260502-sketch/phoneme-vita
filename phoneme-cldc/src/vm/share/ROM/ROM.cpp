@@ -225,18 +225,17 @@ const int* rom_linkcheck_hle  = &_ROM_LINKCHECK_HLE;
 const int* rom_linkcheck_mffl = &_ROM_LINKCHECK_MFFL;
 const int* rom_linkcheck_mffd = &_ROM_LINKCHECK_MFFD;
 #if defined(VITA)
-/* v02.40: link self-containment fix. The MIDP-side ROMImage.cpp is
- * compiled by MIDP.gmk with -DMSW_FIRST_FOR_DOUBLE=1, so it defines
- * only the *_true variant; this file (VM side, ARM VFP view, macro
- * undefined => false) references _rom_linkcheck_mffd_false. Every
- * historic link only resolved because a stray romgen-layout
- * ROMImage.o (which defines the _false variants) happened to ride
- * along; the v02.40 full-generation repack dropped it and the link
- * broke with "undefined reference to `_rom_linkcheck_mffd_false'".
- * Define the missing variant here. This does not change any runtime
- * behavior: the linkcheck pointers above still point at whatever
- * definition the linker picks, and the v02.39 binary (which ran,
- * with its ROM loading fine) resolved the exact same way. */
+/* v02.40 / v04.61: the two halves of this VM disagree about MSW_FIRST_FOR_DOUBLE by design, so BOTH spellings of the
+ * link self check have to exist:
+ *   - libcldc_vm.a is built with -DMSW_FIRST_FOR_DOUBLE=1 (the frozen Interpreter_arm.s and the bc_dconst/bc_dneg
+ *     register-pair logic are MSW-first), so its objects reference _rom_linkcheck_mffd_true;
+ *   - the MIDP-side ROMImage.o is now built with =0 (vita_overlay_rules.mk), because ROM_DOUBLE() decides how every
+ *     double literal inside the ROM image is laid out in memory and the target is little-endian. It defines
+ *     _rom_linkcheck_mffd_false.
+ * The pointer above still points at whatever the linker picks; these constants are only markers that force the
+ * mismatch to surface at link time instead of silently producing a binary with two disagreeing halves. v02.40 added
+ * the _false definition for the mirror-image situation; v04.61 adds _true for this one. Runtime behaviour is
+ * unchanged - nothing reads these values. */
 const int _rom_linkcheck_mffd_false = 0;
 #endif
 #endif

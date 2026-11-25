@@ -376,6 +376,16 @@ void Compiler::process_interpretation_log() {
 #endif
 
     if( m().can_be_compiled() ) {
+#if defined(VITA)
+      OopDesc** next = p + 1;
+      while (*next != NULL && *next != *p) {
+        ++next;
+      }
+      if (*next == NULL || m().execution_entry() == (address)shared_invoke_compiler) {
+        *p = NULL;
+        continue;
+      }
+#endif
       m().set_execution_entry((address) shared_invoke_compiler);
       possible_to_compile_count++;
     }
@@ -850,7 +860,29 @@ void Compiler::update_null_check_stubs() {
 #endif //ENABLE_NPCE
 #endif //ENABLE_INTERNAL_CODE_OPTIMIZER
 
+#if defined(VITA)
+extern "C" unsigned long long sceKernelGetProcessTimeWide(void);
+extern "C" void vita_perf_compile_slice(unsigned long long) __attribute__((weak));
+extern "C" int vita_perf_jit_enabled(void) { return UseCompiler ? 1 : 0; }
+
+class VitaCompilationTimer {
+  unsigned long long _start;
+public:
+  VitaCompilationTimer(bool inlining)
+      : _start(!inlining && vita_perf_compile_slice != NULL
+                   ? sceKernelGetProcessTimeWide() : 0) {}
+  ~VitaCompilationTimer() {
+    if (_start != 0) {
+      vita_perf_compile_slice(sceKernelGetProcessTimeWide() - _start);
+    }
+  }
+};
+#endif
+
 void Compiler::process_compilation_queue( JVM_SINGLE_ARG_TRAPS ) {
+#if defined(VITA)
+  VitaCompilationTimer vita_compilation_timer(is_inlining());
+#endif
   // Tell OS to interrupt compilation after a platform-specific amount
   // of time. This avoid long compilation pauses when compiling big methods.
   Os::start_compiler_timer();

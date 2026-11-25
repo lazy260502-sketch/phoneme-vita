@@ -822,20 +822,27 @@ void Disassembler::emit_vfp_instruction(int instr, int instr_offset) {
       vfp_reg = vfp_system_reg;
     }
 
+    /* v04.67: print the VFPv3 spelling of these transfers. fmsr/fmrs/fmxr/
+     * fmrx/fmstat are the VFPv2 mnemonics for the same opcodes; current GNU as
+     * rejects them under -mfpu=vfpv3 ("selected processor does not support
+     * `fmsr s0,r0'"), which is why Interpreter_arm.o used to have to be frozen
+     * instead of regenerated. The encodings are unchanged - verified by
+     * assembling the rewritten text and diffing the disassembly of the two
+     * objects (identical instruction words at identical addresses). */
     if (opcode == 0 && cpnum == 10 && L == 0) {
-      stream()->print("fmsr%s\t%s, %s", cond_name(cond), fn, reg_name(rd));
+      stream()->print("vmov%s\t%s, %s", cond_name(cond), fn, reg_name(rd));
     }
     else if (opcode == 0 && cpnum == 10 && L == 1) {
-      stream()->print("fmrs%s\t%s, %s", cond_name(cond), reg_name(rd), fn);
+      stream()->print("vmov%s\t%s, %s", cond_name(cond), reg_name(rd), fn);
     }
     else if (opcode == 7 && cpnum == 10 && L == 1 && N == 0 && Fn == 0x1 && Fd == 0xF) {
-      stream()->print("fmstat%s", cond_name(cond));
+      stream()->print("vmrs%s\tAPSR_nzcv, fpscr", cond_name(cond));
     }
     else if (opcode == 7 && cpnum == 10 && L == 0 && N == 0) {
-      stream()->print("fmxr%s\t%s, %s", cond_name(cond), vfp_reg, reg_name(rd));
+      stream()->print("vmsr%s\t%s, %s", cond_name(cond), vfp_reg, reg_name(rd));
     }
     else if (opcode == 7 && cpnum == 10 && L == 1 && N == 0) {
-      stream()->print("fmrx%s\t%s, %s", cond_name(cond), reg_name(rd), vfp_reg);
+      stream()->print("vmrs%s\t%s, %s", cond_name(cond), reg_name(rd), vfp_reg);
     } else {
       unknown_vfp_instr(instr);
     }
@@ -846,10 +853,11 @@ void Disassembler::emit_vfp_instruction(int instr, int instr_offset) {
     Register rd  = rd_field(instr);
     Register rn  = rn_field(instr);
 
+    /* v04.67: fmdrr/fmrrd -> vmov (VFPv3 spelling, same encoding). */
     if (cpnum == 11 && L == 0) {
-      stream()->print("fmdrr%s\t%s, %s, %s", cond_name(cond), fm, reg_name(rd), reg_name(rn));
+      stream()->print("vmov%s\t%s, %s, %s", cond_name(cond), fm, reg_name(rd), reg_name(rn));
     } else if (cpnum == 11 && L == 1) {
-      stream()->print("fmrrd%s\t%s, %s, %s", cond_name(cond), reg_name(rd), reg_name(rn), fm);
+      stream()->print("vmov%s\t%s, %s, %s", cond_name(cond), reg_name(rd), reg_name(rn), fm);
     } else {
       unknown_vfp_instr(instr);
     }
@@ -866,17 +874,32 @@ void Disassembler::emit_vfp_instruction(int instr, int instr_offset) {
       case 2:
       case 3:
       case 5: {
-        stream()->print("f%sm", (L ? "ld" : "st"));
-        if (rn == Assembler::sp || rn == Assembler::jsp) {
-          // use stack addressing mnemonics
-          stream()->put(L == P ? 'e' : 'f');
-          stream()->put(L == U ? 'd' : 'a');
-        } else {
-          // use non-stack addressing mnemonics
-          stream()->put(U ? 'i' : 'd');
-          stream()->put(P ? 'b' : 'a');
+        /* v04.67: "fldmfds"/"fstmfds" are the VFPv2 spellings; GNU as rejects
+         * them under -mfpu=vfpv3. VFPv3 has no fd/da forms for vldm/vstm - only
+         * ia and db - and the register type is taken from the register list, so
+         * the old trailing 's'/'d' (%c) is not emitted any more.
+         *
+         * The mapping is NOT a straight rename: VFPv2's "fd" is the full-
+         * descending stack case, which is vldmia for loads and vstmdb for
+         * stores. Checked against the frozen Interpreter_arm.o, whose
+         * `fldmfds r6!, {s1}` / `fstmfds r6!, {s1}` are encoded ecf60a01 /
+         * ed660a01, i.e. exactly vldmia r6! / vstmdb r6!.
+         * sp/fp use the dedicated vpop/vpush spellings. */
+        if (rn == Assembler::sp) {
+          /* vpush/vpop imply the stack pointer and take NO base register
+           * operand, so they are only valid when the base really is sp. */
+          stream()->print(L ? "vpop" : "vpush");
+          stream()->print("%s", cond_name(cond));
+          stream()->print("\t");
+          emit_vfp_register_list(instr);
+          break;
         }
-        stream()->print("%c", type);
+        /* Everything else, jsp included: VFPv3 has no fd/da forms for
+         * vldm/vstm. "fd" is full-descending, which is vldmia for loads and
+         * vstmdb for stores - checked against the frozen object
+         * (fldmfds r6!,{s1} = ecf60a01 = vldmia, fstmfds r6!,{s1} = ed660a01
+         * = vstmdb). */
+        stream()->print("v%sm%s", (L ? "ld" : "st"), (L ? "ia" : "db"));
         stream()->print("%s", cond_name(cond));
         stream()->print("\t%s", reg_name(rn));
         if (W) {
@@ -888,7 +911,9 @@ void Disassembler::emit_vfp_instruction(int instr, int instr_offset) {
       }
       case 4:
       case 6: {
-        stream()->print("f%s%c%s\t%s, ", (L ? "ld" : "st"), type,
+        /* v04.67: "flds"/"fsts" -> "vldr"/"vstr" (VFPv3 spelling, same
+         * encoding; the type comes from the register name in fd). */
+        stream()->print("v%sr%s\t%s, ", (L ? "ld" : "st"),
                       cond_name(cond), fd);
         emit_address5(instr, instr_offset);
         break;

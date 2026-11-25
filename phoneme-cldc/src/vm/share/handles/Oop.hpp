@@ -302,7 +302,7 @@ public:
 
   /// Double field access operations.
   jdouble double_field(int offset) const { 
-#if !HOST_LITTLE_ENDIAN    
+#if !HOST_LITTLE_ENDIAN
     int* words = (int*)obj()->double_field_addr(offset);
     return jdouble_from_msw_lsw(words[WORD_FOR_MSW_IN_DOUBLE], 
                                 words[WORD_FOR_LSW_IN_DOUBLE]);  
