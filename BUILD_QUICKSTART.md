@@ -36,6 +36,8 @@
 - `vita-port/CMakeLists.txt`:只管链接最终 ELF 和打包 VPK,**不放 overlay 逻辑**。
   也只放构建内容(工具链/版本/源列表/链接顺序/打包);版本历史论证写 `PROJECT_MEMORY.md`
   (v04.35 已把 7114 行精简到 ~700 行,代码逐行未变)。版本号只在 Configuration 块末尾写一次。
+  **这条已由 `vita-port/build.sh` 强制**:出现多于一个 `set(VITA_VERSION`,或最后一个之后还有注释行,构建直接失败。
+  只改那一行版本号;说明写 `PROJECT_MEMORY.md`。它被写回过三次,都是"发版说明 + 自己的 set"追加进来。
 
 ## 3. overlay(覆盖/替换)怎么做
 

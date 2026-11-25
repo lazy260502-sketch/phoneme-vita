@@ -22,7 +22,7 @@ Usage:
 """
 import sys
 
-PATH = 'vita-port/CMakeLists.txt'
+PATH = "vita-port/CMakeLists.txt"
 MARKER = [
     '# ---- version marker ---------------------------------------------------',
     '# Every release used to append its own essay + set(VITA_VERSION) above this',
@@ -35,15 +35,39 @@ MARKER = [
 
 
 def version_blocks(lines):
-    """[(start, set_line_index)] for every `set(VITA_VERSION ...)` + its comments."""
+    """[(start, set_line_index)] for every `set(VITA_VERSION ...)` + its comments.
+
+    The marker block this tool itself writes is skipped: it is already the
+    minimal form, and treating it as a normal block would make a second run
+    delete the explanation AND leave the file one line shorter each time (the
+    tool must be idempotent - a second run on an already-slim file should
+    report zero changes, not keep nibbling).
+    """
     out = []
     for i, l in enumerate(lines):
         if 'set(VITA_VERSION' in l:
             s = i
             while s > 0 and lines[s - 1].strip().startswith('#'):
                 s -= 1
+            # Already the marker? (its first comment line names it)
+            if any('version marker' in lines[k] for k in range(s, i)):
+                continue
             out.append((s, i))
     return out
+
+
+def orphan_comment_runs(lines, after):
+    """Comment runs that sit AFTER the file's last `set(VITA_VERSION)`.
+
+    v04.55 lesson: the original version of this tool only removed comment runs
+    that were immediately followed by a `set(VITA_VERSION)` line. Historical
+    essays whose `set()` had been deleted earlier (the "its description is in
+    the block above ... kept as history" ones) therefore survived, and a file
+    that had just been slimmed to 1766 lines still carried 1234 lines of them.
+    The slim is only complete if those go too.
+    """
+    return [(i, lines[i]) for i in range(after, len(lines))
+            if lines[i].strip().startswith('#')]
 
 
 def functional(seq):

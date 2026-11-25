@@ -194,6 +194,40 @@ bash "$PORT_DIR/build_nokia_stubs.sh"
 # ---------------------------------------------------------------------------
 # Step 3: cmake + make
 # ---------------------------------------------------------------------------
+# CMakeLists.txt holds build configuration only; per-release notes go to PROJECT_MEMORY.md. It has been bloated back to
+# 7000+ lines three times (v04.35, v04.54, v04.55 slims), each time by a release note + its own set(VITA_VERSION) appended.
+# Check the exact symptom, not a line count: more than one set(VITA_VERSION), or any comment after the last one.
+cm="$PORT_DIR/CMakeLists.txt"
+cm_sets=$(grep -c '^set(VITA_VERSION' "$cm" || true)
+# A release note is recognizable: a comment block sitting directly above a
+# set(VITA_VERSION), or a comment block at EOF with no cmake command under it.
+# Plain explanatory comments above ordinary build targets (e.g. "why this jar
+# exists") are legitimate configuration and must not trip the gate - a gate
+# that fires on a clean file gets disabled by the next person, which is how the
+# 7000-line bloat came back twice.
+cm_tail=$(awk -v lastok=0 '
+    { l[NR] = $0 }
+    END {
+        last = 0
+        for (i = 1; i <= NR; i++) if (l[i] ~ /^set\(VITA_VERSION/) last = i
+        bad = 0
+        run = 0
+        for (i = last + 1; i <= NR; i++) {
+            if (l[i] ~ /^[[:space:]]*#/) { run++; continue }
+            if (l[i] ~ /^[[:space:]]*$/) continue
+            if (run > 3) bad += run
+            run = 0
+        }
+        if (run > 0) bad += run
+        print bad + 0
+    }' "$cm")
+if [ "$cm_sets" -ne 1 ] || [ "$cm_tail" -ne 0 ]; then
+    echo "ERROR: $cm has $cm_sets set(VITA_VERSION) and $cm_tail release-note comment lines after the last one."
+    echo "       Put the version note in PROJECT_MEMORY.md, keep ONE set(VITA_VERSION) with no essay, or run:"
+    echo "       python3 tools/slim_cmake.py --write   (check the version it leaves, see tools/slim_cmake.py MARKER)"
+    exit 1
+fi
+
 echo "==> Configuring and linking..."
 BUILD_DIR="$PORT_DIR/build/cmake"
 mkdir -p "$BUILD_DIR"
