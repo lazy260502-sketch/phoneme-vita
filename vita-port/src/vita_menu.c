@@ -3572,6 +3572,7 @@ int vita_menu_run(VitaGameSel *out) {
                           (i == SET_VIBRATE) ? "振动" :
                           (i == SET_PERMS)   ? "权限" :
                           (i == SET_KEYMAP)  ? "按键映射" :
+                          (i == SET_JIT)     ? "JIT 编译" :
                           (i == SET_3D)      ? "3D 模式" :
                           (i == SET_DIAG)    ? "帧率浮层" :
                           (i == SET_DIAGPOS) ? "浮层位置" :
@@ -3594,7 +3595,7 @@ int vita_menu_run(VitaGameSel *out) {
                        game_count, inbox_count);
             y += 34;
             draw_text(TABBAR_W + 20, y,
-                      "JIT 首轮后崩溃未解(v01.45), 慎开", 1, C_HINT);
+                      "测试 JIT 可选 14MB Java 堆，更改后重新启动游戏", 1, C_HINT);
             y += 24;
             draw_text(TABBAR_W + 20, y,
                       "硬件3D需libshacccg, 且占用GXM(系统键盘不可用)", 1, C_HINT);

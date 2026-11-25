@@ -1223,7 +1223,68 @@ int pcsl_file_read(void *handle, unsigned char *buf, long size) {
             return 0; /* EOF at the logical size */
         }
     }
-    return sceIoRead(vf->fd, buf, size);
+    {
+        /* v04.58 DIAGNOSTIC: RMS reads 40 bytes (the db header) and gets
+         * nothing back, so every store opens with next/live/ver/data/free
+         * all zero (log193/194/195, 54 of 54 opens). The repair added in
+         * v04.56 keeps the MIDlet alive but cannot recover anything, because
+         * salvageStore() scans the file and hits EOF at byte 40:
+         *     [rms] SALVAGE name='coreA' live=0 ... scan_end=40
+         * The files themselves are HEALTHY on disk (verified: 104..51344
+         * bytes, valid "midp-rms" signature, sane next_id/num_live/data_size),
+         * so something between RecordStoreImpl.read() and sceIoRead() loses
+         * the data. Three things can do that and they look identical from
+         * Java: a bad file position, the v01.47 logical_size clamp, and a
+         * short sceIoRead. Print all three, but ONLY when the read comes back
+         * short - a healthy read is the common case and must stay silent. */
+        long pos = (long)sceIoLseek(vf->fd, 0, SCE_SEEK_CUR);
+        SceIoStat st;
+        long long fsz = -1;
+        int n;
+        /* Report the size WITHOUT moving the file position - an earlier
+         * version called sceIoLseek(SEEK_END) here and had to seek back,
+         * which is one more chance to get it wrong in the code being
+         * debugged. sceIoGetstat does not touch the fd at all. */
+        memset(&st, 0, sizeof(st));
+        if (vf->path[0] != '\0' && sceIoGetstat(vf->path, &st) >= 0) {
+            fsz = (long long)st.st_size;
+        }
+        if (strstr(vf->path, "/rms/") != NULL) {
+            unsigned char transfer[1024];
+            long total = 0;
+            while (total < size) {
+                long count = size - total;
+                if (count > (long)sizeof(transfer)) {
+                    count = sizeof(transfer);
+                }
+                n = (int)sceIoRead(vf->fd, transfer, count);
+                if (n <= 0) {
+                    if (n < 0) {
+                        fprintf(stderr, "[pcsll] RMS read error fd=%d rc=0x%08x pos=%ld\n",
+                                vf->fd, (unsigned int)n, pos);
+                        return total > 0 ? (int)total : -1;
+                    }
+                    break;
+                }
+                memcpy(buf + total, transfer, n);
+                total += n;
+                if (n < count) {
+                    break;
+                }
+            }
+            n = (int)total;
+        } else {
+            n = (int)sceIoRead(vf->fd, buf, size);
+        }
+        if (n < (int)size) {
+            fprintf(stderr,
+                    "[pcsll] SHORT read fd=%d path='%s' pos=%ld file=%lld "
+                    "want=%ld got=%d logical=%ld\n",
+                    vf->fd, vf->path, pos,
+                    fsz, size, n, (long)vf->logical_size);
+        }
+        return n < 0 ? -1 : n;
+    }
 }
 
 int pcsl_file_write(void *handle, unsigned char *buf, long size) {
@@ -1236,7 +1297,37 @@ int pcsl_file_write(void *handle, unsigned char *buf, long size) {
         return -1; /* dead handle - fail fast (see pcsl_file_seek) */
     }
     {
-        int n = (int)sceIoWrite(vf->fd, buf, size);
+        int n;
+        if (strstr(vf->path, "/rms/") != NULL) {
+            unsigned char transfer[1024];
+            long total = 0;
+            while (total < size) {
+                long count = size - total;
+                if (count > (long)sizeof(transfer)) {
+                    count = sizeof(transfer);
+                }
+                memcpy(transfer, buf + total, count);
+                n = (int)sceIoWrite(vf->fd, transfer, count);
+                if (n <= 0) {
+                    if (n < 0) {
+                        fprintf(stderr, "[pcsll] RMS write error fd=%d rc=0x%08x\n",
+                                vf->fd, (unsigned int)n);
+                        return total > 0 ? (int)total : -1;
+                    }
+                    break;
+                }
+                total += n;
+                if (n < count) {
+                    break;
+                }
+            }
+            n = (int)total;
+        } else {
+            n = (int)sceIoWrite(vf->fd, buf, size);
+            if (n < 0) {
+                return -1;
+            }
+        }
         /* v01.47: a write past the logical size means the file is
          * growing again (RMS record append after a compact); the
          * clamp no longer matches reality, lift it. -1 = no clamp. */

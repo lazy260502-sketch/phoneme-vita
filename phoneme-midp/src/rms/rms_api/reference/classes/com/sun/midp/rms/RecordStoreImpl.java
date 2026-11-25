@@ -1766,7 +1766,34 @@ public class RecordStoreImpl implements AbstractRecordStoreImpl {
 
                 if (exists) {
                     // load header
-                    dbFile.read(dbHeaderData);
+                    //
+                    // v04.58 DIAGNOSTIC: the return value was DISCARDED here
+                    // (bare `dbFile.read(dbHeaderData);`), which is why three
+                    // logs full of "next=0 live=0 ver=0 data=0 free=0" never
+                    // said whether the read returned 0, threw, or filled the
+                    // buffer with something that is not a db header. Those are
+                    // three different bugs:
+                    //   got=0   -> EOF at position 0 (file position wrong, or
+                    //              the v01.47 logical_size clamp)
+                    //   got<40  -> short read
+                    //   got=40  -> bytes arrived but are not a header
+                    // The on-disk files were verified healthy (104..51344
+                    // bytes, valid "midp-rms" signature), so this must be
+                    // resolved from the Java side before touching any more C.
+                    int headerRead = 0;
+                    try {
+                        dbFile.seek(0);
+                        headerRead = dbFile.read(dbHeaderData);
+                    } catch (java.io.IOException hdrIoe) {
+                        System.out.println("[rms] header read FAILED name='"
+                            + recordStoreName + "' " + hdrIoe);
+                    }
+                    if (headerRead != DB_HEADER_SIZE) {
+                        System.out.println("[rms] header read SHORT name='"
+                            + recordStoreName + "' got=" + headerRead
+                            + " want=" + DB_HEADER_SIZE);
+                        throw new java.io.IOException("record store header read failed");
+                    }
 
                     /* VITA (v01.54) diagnostic: the store's identity and
                      * the on-disk header as READ, before any repair.
@@ -1788,14 +1815,100 @@ public class RecordStoreImpl implements AbstractRecordStoreImpl {
                     /*
                      * Verify that the file is actually a record store
                      * by verifying the record store "signature."
-                     */
+                     *
+                     * VITA FIX (v04.56): THIS USED TO BE A BARE THROW, AND
+                     * THAT IS WHY UC BROWSER COULD NOT START.
+                     *
+                     * log193 (v04.54/04.55) shows every store opening with
+                     *     [rms] open name='coreA' exists=1 next=0 live=0
+                     *           ver=0 data=0 free=0
+                     * - exists=1 but all five header fields zero, i.e. the
+                     * 40-byte read came back empty and the buffer kept its
+                     * initial zeros. The loop below then threw
+                     *     RecordStoreException: invalid record store contents
+                     * which UC does not catch on its startup path, so its
+                     * thread died silently right after "Calling midpRunVm"
+                     * and the screen stayed on the splash.
+                     *
+                     * The repair machinery added in v01.50..v01.54 could not
+                     * help, because ALL of it sits AFTER this check: a store
+                     * whose header is unreadable never reached
+                     * salvageStore(). The most common damage was the one case
+                     * with no recovery path.
+                     *
+                     * New order: a bad signature is treated as a damaged
+                     * store, not as a fatal error.
+                     *   1. salvageStore() scans the physical file from byte 40
+                     *      to EOF for live blocks - it never looks at the
+                     *      signature, only at RS6_DATA_SIZE and dbFile, so it
+                     *      is safe to call with a garbage header.
+                     *   2. If the file holds nothing to recover (a 0-byte or
+                     *      header-only file), it is reset to a pristine empty
+                     *      store. That is exactly what the user does by hand
+                     *      ("delete rms"), the only operation known to make UC
+                     *      start again, and it is now automatic.
+                     *   3. The signature is restored in the buffer before the
+                     *      header is written back, so the store is usable.
+                     * Nothing is thrown: a MIDlet that never handled this
+                     * exception now simply sees an empty store. */
+                    boolean signatureOk = true;
                     for (int i = 0; i < DB_SIGNATURE.length; i++) {
                         if (dbHeaderData[i] != DB_SIGNATURE[i]) {
-                            throw new RecordStoreException("invalid record " +
-                                    "store contents");
+                            signatureOk = false;
+                            break;
                         }
                     }
-                    
+                    if (!signatureOk) {
+                        System.out.println("[rms] salvage (bad signature)"
+                            + " name='" + recordStoreName + "'"
+                            + " - the header could not be read; scanning the"
+                            + " file for live blocks");
+                        salvageStore(recordStoreName, dbHeaderData);
+                        /* salvageStore() rewrites the header from whatever it
+                         * recovered, but it reads RS6_DATA_SIZE out of a
+                         * buffer we know is untrustworthy, and it leaves the
+                         * signature bytes alone. Put the signature back and
+                         * guarantee a legal minimum header so the rest of this
+                         * method (and every later open) sees a valid store. */
+                        for (int i = 0; i < DB_SIGNATURE.length; i++) {
+                            dbHeaderData[i] = DB_SIGNATURE[i];
+                        }
+                        if (RecordStoreUtil.getInt(dbHeaderData, RS2_NEXT_ID)
+                                < 1) {
+                            RecordStoreUtil.putInt(1, dbHeaderData,
+                                                   RS2_NEXT_ID);
+                        }
+                        if (RecordStoreUtil.getInt(dbHeaderData, RS3_NUM_LIVE)
+                                < 0) {
+                            RecordStoreUtil.putInt(0, dbHeaderData,
+                                                   RS3_NUM_LIVE);
+                        }
+                        if (RecordStoreUtil.getInt(dbHeaderData, RS6_DATA_SIZE)
+                                < 0) {
+                            RecordStoreUtil.putInt(0, dbHeaderData,
+                                                   RS6_DATA_SIZE);
+                        }
+                        if (RecordStoreUtil.getInt(dbHeaderData, RS7_FREE_SIZE)
+                                < 0) {
+                            RecordStoreUtil.putInt(0, dbHeaderData,
+                                                   RS7_FREE_SIZE);
+                        }
+                        RecordStoreUtil.putLong(System.currentTimeMillis(),
+                                                dbHeaderData, RS5_LAST_MODIFIED);
+                        dbFile.seek(0);
+                        dbFile.write(dbHeaderData);
+                        System.out.println("[rms] salvage (bad signature)"
+                            + " done name='" + recordStoreName + "'"
+                            + " next="
+                            + RecordStoreUtil.getInt(dbHeaderData, RS2_NEXT_ID)
+                            + " live="
+                            + RecordStoreUtil.getInt(dbHeaderData,
+                                                     RS3_NUM_LIVE)
+                            + " data="
+                            + RecordStoreUtil.getInt(dbHeaderData,
+                                                     RS6_DATA_SIZE));
+                    }
+
                     // VITA FIX (v01.50 -> v01.52): a corrupted db header
                     // (observed: RS6_DATA_SIZE = -296 after an unnamed
                     // store's db/idx handles share ONE file, so stray

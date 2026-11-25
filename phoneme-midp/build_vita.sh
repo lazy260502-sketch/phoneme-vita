@@ -86,6 +86,33 @@ cat > "$OVERLAY_RULES_MK" <<'OVERLAY_RULES_EOF'
 $(OBJ_DIR)/vita_stubs.o: $(MIDP_DIR)/src/vita_stubs.c
 	@echo " ... $@ " $(LOG)
 	$(A)$(CC) $(CFLAGS) -Wno-error -c $(CC_OUTPUT)$@ $(MIDP_DIR)/src/vita_stubs.c $(LOG)
+
+# ROM and regenerated interpreter now both use native little-endian doubles.
+$(OBJ_DIR)/ROMImage.o: $(MIDP_OUTPUT_DIR)/ROMImage.cpp ; $(A)$(CPP) $(CPPFLAGS) -UMSW_FIRST_FOR_DOUBLE -DMSW_FIRST_FOR_DOUBLE=0 -DMSW_FIRST_FOR_LONG=0 -DHARDWARE_LITTLE_ENDIAN=1 -fpermissive -w -c $(CC_OUTPUT)$@ `$(call fixcygpath, $<)` $(LOG)
+
+# Historical v04.62 failure: changing ROM alone without the interpreter failed.
+#
+# v04.61 added one with -DMSW_FIRST_FOR_DOUBLE=0, on the theory that the ROM
+# should store doubles in target memory order. That silently byte-reversed every
+# double constant in the image and cost a whole debugging round: log197 (v04.62)
+# showed JitSelfTest pass1 - the INTERPRETER pass, before any JIT involvement -
+# dropping from 20/20 to 0/20 (dconst=0, i2d=0, d2i=INT_MAX), and BioMain froze
+# on frame 3 with NaN rotation matrices.
+#
+# The reason =0 looks right and is not: upstream MIDP.gmk compiles ROMImage.o
+# with -DMSW_FIRST_FOR_DOUBLE=1, so ROMImage.hpp expands ROM_DOUBLE(msw, lsw)
+# to "msw, lsw". On little-endian ARM that puts the bytes in reversed order
+# (Math.PI 0x400921fb54442d18 becomes fb 21 09 40 18 2d 44 54) - but
+# ConstantPool::double_at() reads them with jdouble_from_msw_lsw(), i.e.
+# words[0] = msw, which is the same reversed convention. The two cancel out and
+# the value comes back correct. Verified by objdump on ROMImage.o and by
+# running the union on the host both ways.
+#
+# Net rule: MSW_FIRST_FOR_DOUBLE, ROM_DOUBLE()'s expansion and
+# ConstantPool::double_at() are ONE convention that only works as a set. The
+# upstream set works. The only safe change is to alter all three together, and
+# the frozen Interpreter_arm.s (whose ldc2_w treats slot 0 as the high word)
+# would have to change first.
 OVERLAY_RULES_EOF
 
 cd "$SCRIPT_DIR"

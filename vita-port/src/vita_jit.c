@@ -33,6 +33,8 @@ extern unsigned char UseCompiler __attribute__((weak));
 extern unsigned char MixedMode __attribute__((weak));
 extern int CompilerAreaPercentage __attribute__((weak));
 extern int CompilerAreaSlack __attribute__((weak));
+extern int MaxCompilationTime __attribute__((weak));
+extern int CompilationAbstinenceTicks __attribute__((weak));
 
 /* probe counters (Compiler.cpp, VITA block) */
 extern volatile unsigned int vita_jit_try_count __attribute__((weak));
@@ -71,6 +73,13 @@ void vita_jit_round_begin(int round, int policy) {
                      g_area_pct0, g_area_slack0);
     }
     if (policy != 0) {
+        /* log209: back-to-back 30 ms compiler slices consumed 11 seconds
+         * across 51 frames. Let phoneME suspend at its usual safe points
+         * and run Java for two compiler ticks before resuming. */
+        if (&MaxCompilationTime != NULL && &CompilationAbstinenceTicks != NULL) {
+            MaxCompilationTime = 4;
+            CompilationAbstinenceTicks = 2;
+        }
         UseCompiler = g_use_compiler0;
         MixedMode = g_mixed_mode0;
         CompilerAreaPercentage = g_area_pct0;
@@ -80,6 +89,11 @@ void vita_jit_round_begin(int round, int policy) {
                      CompilerAreaPercentage);
     }
     /* policy 0: runMidlet.c passes "-int" itself; nothing to do. */
+    crumb_printf("jit: round %d policy=%d MaxCompilationTime=%d ms "
+                 "CompilationAbstinenceTicks=%d",
+                 round, policy,
+                 &MaxCompilationTime != NULL ? MaxCompilationTime : -1,
+                 &CompilationAbstinenceTicks != NULL ? CompilationAbstinenceTicks : -1);
 }
 
 void vita_jit_round_end(int round) {

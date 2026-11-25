@@ -226,13 +226,57 @@ static void wd_dump_thread(const char *tag, SceUID tid) {
             }
         }
         if (!printed) {
+            SceKernelRWLockInfo ri;
+            memset(&ri, 0, sizeof(ri));
+            ri.size = sizeof(ri);
+            if (sceKernelGetRWLockInfo(wid, &ri) >= 0) {
+                n = snprintf(buf, sizeof(buf),
+                             "[WD] %s waits on RWLOCK 0x%x '%s' "
+                             "readWait=%d writeOwner=%d\n",
+                             tag, (unsigned)wid, ri.name,
+                             ri.numReadWaitThreads, (int)ri.writeOwnerId);
+                wd_log(buf, n);
+                printed = 1;
+            }
+        }
+        if (!printed) {
+            SceKernelMppInfo pi;
+            memset(&pi, 0, sizeof(pi));
+            pi.size = sizeof(pi);
+            if (sceKernelGetMsgPipeInfo(wid, &pi) >= 0) {
+                n = snprintf(buf, sizeof(buf),
+                             "[WD] %s waits on MSGPIPE 0x%x '%s' "
+                             "bufSize=%d free=%d sendWait=%d recvWait=%d\n",
+                             tag, (unsigned)wid, pi.name, pi.bufSize,
+                             pi.freeSize, pi.numSendWaitThreads,
+                             pi.numReceiveWaitThreads);
+                wd_log(buf, n);
+                printed = 1;
+            }
+        }
+        if (!printed) {
             /* Nothing owns that id any more. Say so EXPLICITLY: this is the
              * "waiter can never be woken" case and it must not be mistaken
-             * for an ordinary wait. */
+             * for an ordinary wait.
+             *
+             * v04.55: the object classes probed above are everything vitaSDK
+             * exposes a GetInfo for (mutex / sema / eventflag / rwlock /
+             * msgpipe). Two gaps remain and must be stated rather than
+             * papered over:
+             *   - LwMutex / LwCond have NO info API in this SDK, so a waiter
+             *     blocked on one lands here and looks identical to a waiter on
+             *     a destroyed object. log192's 0x104bf may be exactly that.
+             *   - a genuinely deleted object is indistinguishable from an
+             *     object type we cannot query, for the same reason.
+             * So the message names the ambiguity instead of claiming the
+             * stronger conclusion. What IS certain is that the id is not one of
+             * the five queryable classes and that the thread never advances,
+             * which is enough to stop looking at the render path. */
             n = snprintf(buf, sizeof(buf),
-                         "[WD] %s waits on 0x%x which is NOT a live mutex / "
-                         "sema / eventflag -> owner is gone, the waiter "
-                         "cannot be woken\n",
+                         "[WD] %s waits on 0x%x: not a queryable mutex / sema "
+                         "/ eventflag / rwlock / msgpipe (either a LwMutex, "
+                         "which this SDK cannot introspect, or a deleted "
+                         "object). Thread cannot make progress.\n",
                          tag, (unsigned)wid);
             wd_log(buf, n);
         }

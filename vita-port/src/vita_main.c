@@ -174,86 +174,11 @@ int vita_jit_policy = VITA_JIT_DEFAULT;
  * round. Weak, so a build without the compiler subsystem still links. */
 extern unsigned char UseCompiler __attribute__((weak));
 
-/* v04.18: set by the VM's OsMemory_allocate_chunk when the Java heap chunk was
- * backed by VM-domain (executable) memory. Weak for the same reason: a VM built
- * without that path must not break the launcher, and an absent symbol resolves
- * to 0 = "not executable", which is the safe answer. */
-extern int vita_heap_executable(void) __attribute__((weak));
-
-static int vita_jit_heap_is_executable(void) {
-    if (&vita_heap_executable == NULL) {
-        return 0;   /* VM built without the VM-domain heap path */
-    }
-    return vita_heap_executable() != 0;
-}
-
-/* v04.33: the jar running this round, so read_jit_policy() can honour a
- * per-game "jit=" in game.cfg. Set right after the menu / launch.cfg decided
- * which jar to run; on the very first round of a session it is still empty,
- * so that round uses launch.cfg (and the game.cfg value takes over from the
- * next round / next launch of the same game). Keeping the decision here
- * instead of moving the whole JIT block after the menu is deliberate: the
- * JIT policy must be fixed before the VM starts, and this way nothing about
- * the JIT ordering changes. */
-static char g_jit_jar[256];
-
-/* Returns the game.cfg "jit=" value, or -1 when unset/unreadable. */
-static int read_game_jit(void) {
-    char path[320];
-    char buf[256];
-    const char *slash;
-    SceUID fd;
-    int n;
-
-    if (g_jit_jar[0] == '\0') {
-        return -1;
-    }
-    slash = strrchr(g_jit_jar, '/');
-    if (slash == NULL) {
-        return -1;
-    }
-    snprintf(path, sizeof(path), "%.*s/game.cfg",
-             (int)(slash - g_jit_jar), g_jit_jar);
-    fd = sceIoOpen(path, SCE_O_RDONLY, 0);
-    if (fd < 0) {
-        return -1;
-    }
-    memset(buf, 0, sizeof(buf));
-    n = sceIoRead(fd, buf, sizeof(buf) - 1);
-    sceIoClose(fd);
-    if (n <= 0) {
-        return -1;
-    }
-    buf[n] = '\0';
-    {
-        char *p = buf;
-        while ((p = strstr(p, "jit=")) != NULL) {
-            if ((p == buf || p[-1] == '\n') && p[4] >= '0' && p[4] <= '2') {
-                return p[4] - '0';
-            }
-            p += 4;
-        }
-    }
-    return -1;
-}
-
-/* Read the optional "jit=N" setting from launch.cfg. Missing or malformed
- * values leave the default in place. A per-game game.cfg entry wins (see
- * read_game_jit above).
- *
- * v04.52: restored to its previous behaviour. I had briefly stopped reading
- * launch.cfg while chasing the log191 freeze under the wrong theory that the
- * JIT was compiling; the log proves it compiled nothing (UseCompiler(post)=0,
- * compile-requests=0 on every round). The opt-in works and costs nothing when
- * unused, so it stays. */
+/* Global fallback when the selected game inherits its JIT policy. */
 static int read_jit_policy(void) {
     int policy = VITA_JIT_DEFAULT;
-    int per_game = read_game_jit();
     SceUID fd;
 
-    if (per_game >= 0) {
-        return per_game;
-    }
     fd = sceIoOpen(CFG_PATH, SCE_O_RDONLY, 0);
     if (fd >= 0) {
         static char buf[512];
@@ -515,6 +440,7 @@ typedef struct {
     int vkey;              /* -1 = not stated, 0/1 = force off/on */
     int vibrate;           /* -1 = not stated, 0/1 = force off/on */
     int perms;             /* -1 = not stated, 0 = relaxed, 1 = strict */
+    int jit;  /* -1 = inherit launch.cfg */
 } VitaGameConfig;
 
 /* ---- device profiles (v02.84) ----
@@ -582,6 +508,7 @@ static void game_config_defaults(VitaGameConfig *d) {
     d->scale_mode = VITA_SCALE_FIT;
     d->profile = VITA_PROFILE_DEFAULT;
     d->locale[0] = '\0';
+    d->jit = -1;
     d->use_jad = 1;            /* auto: only used when a valid .jad exists */
     d->vkey = -1;              /* follow vkey.cfg */
     d->vibrate = -1;           /* follow the built-in default (on) */
@@ -842,6 +769,10 @@ static int game_config_read(const char *jar, const char *orient,
                         d->profile = profile_by_name(v)->name;
                     } else if (strcmp(k, "locale") == 0) {
                         snprintf(d->locale, sizeof(d->locale), "%s", v);
+                    } else if (strcmp(k, "jit") == 0) {
+                        if (v[0] >= '0' && v[0] <= '2' && v[1] == '\0') {
+                            d->jit = v[0] - '0';
+                        }
                     } else if (strcmp(k, "jad") == 0) {
                         d->use_jad = !(strcmp(v, "off") == 0 ||
                                        strcmp(v, "0") == 0);
@@ -1561,76 +1492,6 @@ int main(int argc, char *argv[]) {
          * midpFinalize tears them down. */
         int round = 0;
         for (;;) {
-            /* v01.58: pick the JIT policy for THIS round. "jit=1" means
-             * first round only, so from round 2 on it degrades to 0 and
-             * runMidlet.c passes "-int" again. */
-            {
-                int cfg_jit = read_jit_policy();
-                /* v03.75: log157 - "jit=2" in launch.cfg crashed the process
-                 * on the first frame the game drew (coredump: fault status
-                 * 0x0d = permission, FAR == pc inside the Java heap, pc == lr
-                 * => instruction fetch from execute-never memory, i.e. the
-                 * compiler area still lives in a USER_RW heap block). That is
-                 * only knowable AFTER the executable-memory probe has run, so
-                 * run it here - the first time a non-zero policy is asked for -
-                 * and downgrade instead of dying. Default jit=0 never enters
-                 * this path, so nobody who does not want the JIT pays for it. */
-                static int jit_probe_done = 0;
-                static int jit_probe_ok = 0;
-                if (cfg_jit != 0) {
-                    if (!jit_probe_done) {
-                        jit_probe_done = 1;
-                        jit_probe_ok = vita_jit_probe();
-                        crumb_printf("jit: executable-memory probe %s",
-                                     jit_probe_ok ? "PASSED"
-                                                  : "FAILED (see [JITPROBE])");
-                    }
-                    if (!jit_probe_ok) {
-                        crumb_printf("jit: cfg=%d -> policy 0 (interpreter); "
-                                     "no executable memory, the JIT would "
-                                     "prefetch-abort on its first call",
-                                     cfg_jit);
-                        cfg_jit = 0;
-                    } else if (!vita_jit_heap_is_executable()) {
-                        /* v04.24: DO NOT downgrade here any more - this check
-                         * cannot work at this point.
-                         *
-                         * log183 proved it: the Java heap is allocated inside
-                         * JVM_Initialize(), which runs AFTER this decision, so
-                         * every round printed "policy 0 ... the Java heap is NOT
-                         * in a VM block" and then, one line later,
-                         * "[heapmem] chunk0 BACKED BY VM-DOMAIN MEMORY". The
-                         * answer always arrived after the question.
-                         *
-                         * The real gate now lives in runMidlet.c, immediately
-                         * after JVM_Initialize(): it injects "-int" only when the
-                         * heap really did not become executable. Keeping the
-                         * policy at the requested value here lets that code take
-                         * the decision with real information.
-                         * This line stays as a boot-order record only. */
-                        crumb_printf("jit: cfg=%d kept at %d here; the heap is "
-                                     "not allocated yet at this point, so the "
-                                     "deciding check is in runMidlet.c after "
-                                     "JVM_Initialize (v04.24). Last known "
-                                     "heap_executable=%d",
-                                     cfg_jit, cfg_jit,
-                                     vita_jit_heap_is_executable());
-                    } else {
-                        crumb_printf("jit: cfg=%d left ENABLED - probe passed "
-                                     "and the Java heap is VM-domain "
-                                     "(executable), so generated code can run",
-                                     cfg_jit);
-                    }
-                }
-                vita_jit_policy = (cfg_jit == 1 && round > 0) ? 0 : cfg_jit;
-                crumb_printf("round %d: jit cfg=%d -> policy=%d",
-                             round, cfg_jit, vita_jit_policy);
-                /* v02.94: a previous "-int" round leaves UseCompiler and
-                 * CompilerAreaPercentage at 0 for the rest of the process,
-                 * so jit=2 never actually enabled the JIT (log119). */
-                vita_jit_round_begin(round, vita_jit_policy);
-            }
-
             snprintf(jar_path, sizeof(jar_path), "Hello.jar");
             /* AUDIO DEBUG: ToneTest (self-driving MMAPI smoke test) is the
              * default while the audio investigation is active. Switch back
@@ -1735,18 +1596,27 @@ int main(int argc, char *argv[]) {
                  * because the Java UI reads it once at init, and the
                  * identity is written to system.config before the VM
                  * reads the property store. */
-                /* v04.33: remember which jar this round runs. read_jit_policy()
-                 * runs at the TOP of the next round (before the menu picks a
-                 * jar again), and that is where a per-game game.cfg "jit=" is
-                 * looked up. Empty on the very first round of a session. */
-                snprintf(g_jit_jar, sizeof(g_jit_jar), "%s/%s",
-                         DATA_DIR, jar_path);
                 VitaGameConfig gc;
                 VitaGameConfig defs;
                 const VitaProfile *pr;
                 /* v02.86: defaults.cfg first (global), then game.cfg. */
                 defaults_read(&defs);
                 game_config_read(jar_path, orient, &defs, &gc);
+                int requested_jit = gc.jit >= 0 ? gc.jit : read_jit_policy();
+                static int probe_result = -1;
+                vita_jit_policy = (requested_jit == 1 && round > 0) ? 0 : requested_jit;
+                if (vita_jit_policy != 0) {
+                    if (probe_result < 0) {
+                        probe_result = vita_jit_probe() ? 1 : 0;
+                    }
+                    if (!probe_result) {
+                        crumb_printf("jit: executable memory unavailable, using interpreter");
+                        vita_jit_policy = 0;
+                    }
+                }
+                crumb_printf("round %d: jit cfg=%d -> policy=%d", round,
+                             requested_jit, vita_jit_policy);
+                vita_jit_round_begin(round, vita_jit_policy);
                 pr = profile_by_name(gc.profile);
                 vita_display_set_size(gc.width, gc.height);
                 vita_display_set_scale_mode(gc.scale_mode);
@@ -1936,6 +1806,7 @@ int main(int argc, char *argv[]) {
                 vita_timing_markf("runMidlet_enter");
                 status = runMidlet(run_argc, run_argv);
                 vita_timing_markf("runMidlet_exit status=%d", status);
+                vita_perf_3d_finish();
                 {
                     /* v02.64: the "a text component has focus" flag and a
                      * still-open system keyboard are process-wide statics;

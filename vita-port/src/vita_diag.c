@@ -30,7 +30,20 @@ extern int vita_menu_font_gw(void);
 #define C_LABEL  0xFF70C0F0u
 #define C_WARN   0xFF5050E0u
 
-static int g_visible = 1;
+/* v04.61: OFF BY DEFAULT.
+ *
+ * log196 (极品飞车) measured `[PERF] seg ... splash=6.05` on every segment.
+ * That slot is not the splash: vita_display.c times it from after
+ * vita_shot_draw_toast() to just before the submit, which covers BOTH
+ * vita_splash_draw() AND vita_diag_draw(). The splash is already neutralised
+ * (v04.51), so the 6.05 ms was this overlay being painted on every single
+ * frame - and it was on because g_visible defaults to 1.
+ *
+ * Nobody asked for a debug overlay in normal play, and 6 ms of a 130 ms frame
+ * (7.6 fps) is 4.6%. If diag.cfg does not exist the overlay now stays hidden;
+ * `on=1` still turns it back on for the diagnostics runs that need it, and the
+ * in-game toggle (vita_diag_toggle) still works on top of that. */
+static int g_visible = 0;
 static int g_detail = 0;
 /* v03.78: which corner. 0 = top-right (default), 1 = top-left,
  * 2 = bottom-right, 3 = bottom-left. Default changed from top-left because
@@ -187,12 +200,20 @@ static void fill_box(uint32_t *fb, int w, int h,
         unsigned int sb = ((c >> 16) & 0xFF) * (unsigned int)alpha;
         for (r = 0; r < bh; r++) {
             uint32_t *row = &fb[(size_t)(y + r) * (size_t)w + (size_t)x];
-            for (col = 0; col < bw; col++) {
-                uint32_t d = row[col];
-                unsigned int r8 = (sr + (d & 0xFF) * ia) / 255u;
-                unsigned int g8 = (sg + ((d >> 8) & 0xFF) * ia) / 255u;
-                unsigned int b8 = (sb + ((d >> 16) & 0xFF) * ia) / 255u;
-                row[col] = 0xFF000000u | (b8 << 16) | (g8 << 8) | r8;
+            /* Batch uncached framebuffer reads and writes. Alternating a
+             * store and a read per pixel serializes the CDRAM accesses. */
+            uint32_t pixels[128];
+            for (col = 0; col < bw; col += 128) {
+                int count = bw - col < 128 ? bw - col : 128;
+                memcpy(pixels, row + col, count * sizeof(*pixels));
+                for (int i = 0; i < count; i++) {
+                    uint32_t d = pixels[i];
+                    unsigned int r8 = (sr + (d & 0xFF) * ia) / 255u;
+                    unsigned int g8 = (sg + ((d >> 8) & 0xFF) * ia) / 255u;
+                    unsigned int b8 = (sb + ((d >> 16) & 0xFF) * ia) / 255u;
+                    pixels[i] = 0xFF000000u | (b8 << 16) | (g8 << 8) | r8;
+                }
+                memcpy(row + col, pixels, count * sizeof(*pixels));
             }
         }
     }
@@ -206,6 +227,7 @@ static void draw_line(uint32_t *fb, int w, int h,
 void vita_diag_draw(uint32_t *fb, int w, int h) {
     unsigned int period = 0, prep = 0, total = 0, fps10 = 0, frames = 0;
     unsigned int frame32 = 0, conv_u = 0, conv_c = 0;
+    unsigned int p3d = 0, max3d = 0, n3d = 0;
     int lh, gw, rows, box_h, box_w, y;
     char l1[96], l2[96];
 
@@ -214,6 +236,13 @@ void vita_diag_draw(uint32_t *fb, int w, int h) {
     }
 
     vita_perf_get(&period, &prep, &total, &fps10, &frames);
+    /* v04.64: the 3D frame wall clock, measured in C at v3d_present() so it
+     * contains the whole MIDlet frame (all of the Java that the JIT did or did
+     * not compile) and costs one clock read per frame. This is the number to
+     * compare between launch.cfg jit=0 and jit=2 - the Java-side ptime probes
+     * are compile-time disabled for exactly this reason (v04.63: one
+     * System.currentTimeMillis() is 57 us, 211x a Java static call). */
+    vita_perf_3d_get(&p3d, &max3d, &n3d);
     if (g_detail) {
         /* Careful with the argument order: positions 3/4 are the memcpy
          * variants, 5/6 are the rgb565->abgr conversion (the one the blit
@@ -250,8 +279,9 @@ void vita_diag_draw(uint32_t *fb, int w, int h) {
 
     if (g_detail) {
         /* Same rule: the fewest characters that still say what the number is. */
-        snprintf(l2, sizeof(l2), "blit %u conv %u/%u f%u",
-                 frame32, conv_u, conv_c, frames);
+        snprintf(l2, sizeof(l2), "blit %u conv %u/%u f%u 3d %u.%ums max %u",
+                 frame32, conv_u, conv_c, frames,
+                 p3d / 1000u, (p3d % 1000u) / 100u, max3d / 1000u);
         rows = 2;
     } else {
         l2[0] = '\0';
