@@ -15,7 +15,7 @@ c = fplib.cpu
 def entry(name, v):
     h, l = bits64(v)
     c.reset_vfp(); c.mem = {}
-    c.wr(STACK, h, 4); c.wr(STACK + 4, l, 4)
+    c.wr(STACK, l, 4); c.wr(STACK + 4, h, 4)
     c.r = [0] * 16
     c.r[6] = STACK; c.r[13] = 0x2f000000; c.r[14] = 0xFFFFFFF0; c.r[15] = sym(name)
     n = 0
@@ -29,7 +29,7 @@ def entry(name, v):
         n += 1
         if n > STEPS:
             raise Abort('step limit')
-    return f64(c.r[0], c.r[1]), n
+    return f64(c.r[1], c.r[0]), n
 
 
 def close(g, w):

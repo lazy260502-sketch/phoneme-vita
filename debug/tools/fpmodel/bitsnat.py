@@ -111,7 +111,7 @@ for x in D_CASES:
         b = dbits(x)
         hi, lo = b >> 32, b & 0xffffffff
         r0, r1, n = call('Java_java_lang_Double_longBitsToDouble', [lo, hi])
-        return (r0 == hi and r1 == lo), 'r0:r1=%#010x:%#010x want=%#010x:%#010x' % (r0, r1, hi, lo)
+        return (r0 == lo and r1 == hi), 'r0:r1=%#010x:%#010x want=%#010x:%#010x' % (r0, r1, lo, hi)
     run_case('longBitsToDouble(%#018x = %r)' % (dbits(x), x), t)
 
 print('TOTAL %d: ok=%d wrong=%d abort=%d' % (tot, ok, bad, ab))

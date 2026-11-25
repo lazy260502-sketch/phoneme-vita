@@ -48,3 +48,35 @@ for v in DV:
         except Abort as e:
             bad += 1; print('ABORT %s(%r) %s' % (nm, v, e))
 print('d2i/f2i hard-float: %d cases, %d bad' % (tot, bad))
+hard_bad = bad
+
+def setup_jit_double(value):
+    bits = struct.unpack('<Q', struct.pack('<d', value))[0]
+    c.d[0] = -9876.5
+    c.r[0] = bits & 0xffffffff
+    c.r[1] = bits >> 32
+
+def setup_jit_float(value):
+    c.s[0] = f32bits(-9876.5)
+    c.r[0] = f32bits(value)
+
+bad = tot = 0
+for value in DV:
+    float_value = f32(value)
+    for name, argument, setup in (
+            ('jvm_d2i_jit', value, lambda value=value: setup_jit_double(value)),
+            ('jvm_f2i_jit', float_value,
+             lambda value=float_value: setup_jit_float(value))):
+        tot += 1
+        try:
+            actual = run(name, setup)
+            expected = java_int(argument)
+            if actual != expected:
+                bad += 1
+                print('WRONG %s(%r) got=%d want=%d' %
+                      (name, argument, actual, expected))
+        except Abort as error:
+            bad += 1
+            print('ABORT %s(%r) %s' % (name, argument, error))
+print('d2i/f2i JIT integer ABI: %d cases, %d bad' % (tot, bad))
+sys.exit(1 if hard_bad or bad else 0)

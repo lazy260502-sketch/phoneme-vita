@@ -3,6 +3,15 @@ import os, sys, struct
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from fplib import *
 
+from armsim import bits64 as ieee_words, f64 as ieee_double
+
+def bits64(value):
+    high, low = ieee_words(value)
+    return low, high
+
+def f64(first, second):
+    return ieee_double(second, first)
+
 OUT = sys.argv[1] if len(sys.argv) > 1 else '/tmp/fpcases.out'
 
 
