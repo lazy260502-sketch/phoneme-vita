@@ -49,4 +49,6 @@ debug/tools/fpmodel/soft_ref.o
 debug/log/
 debug/game/
 debug/3d_game/
+# 同上的第二组 3D 测试包（MBAC 格式核对用的是这一批；游戏本身不入库）
+debug/3d_game2/
 .vscode/
