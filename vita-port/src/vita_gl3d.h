@@ -31,7 +31,8 @@ void vita_gl3d_begin(void);
 
 /* Read the target back into dst (A8B8G8R8, dst_stride in pixels), flipped to
  * top-down, placed at (x, y). Returns the readback time in microseconds. */
-unsigned vita_gl3d_present(uint32_t *dst, int dst_stride, int x, int y);
+unsigned vita_gl3d_present(uint32_t *dst, int dst_stride, int x, int y, int *timed);
+void vita_gl3d_present_finish(unsigned long long frame_stats_us);
 
 /* Backend contract shared with vita_sw3d.h (see vita_3d.c). rgba is
  * A8B8G8R8; m is a column-major clip-space MVP. */
@@ -47,6 +48,9 @@ void vita_gl3d_texture_bind(int handle);
 void vita_gl3d_texture_filter(int nearest);
 /* v04.35: WRAP_S / WRAP_T of the bound texture (1 = clamp to edge). */
 void vita_gl3d_texture_wrap(int clamp_s, int clamp_t);
+/* v04.62: M3G Texture2D.getBlending() -> GLES1 texenv.
+ * 0 = MODULATE (GL default), 1 = REPLACE, 2 = ADD, 3 = SUBTRACT, 4 = BLEND. */
+void vita_gl3d_texture_env(int mode);
 /* v04.41: M3G Fog (near*256, far*256, density*1000; mode 0/80/81). */
 void vita_gl3d_fog(int mode, int color, int near256, int far256,
                    int density1000);

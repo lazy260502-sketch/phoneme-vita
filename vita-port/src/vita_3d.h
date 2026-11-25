@@ -59,6 +59,9 @@ void v3d_texture_filter(int nearest);
  * Both backends implement it - GL via GL_CLAMP_TO_EDGE, the software
  * rasteriser by not taking the fractional part of the coordinate. */
 void v3d_texture_wrap(int clamp_s, int clamp_t);
+/* v04.62: Texture2D.getBlending() -> texenv.
+ * 0 = MODULATE (GL default), 1 = REPLACE, 2 = ADD, 3 = SUBTRACT, 4 = BLEND. */
+void v3d_texture_env(int mode);
 /* v04.41: M3G Fog. `mode` is the raw javax.microedition.m3g value (0 = none,
  * 80 = EXPONENTIAL, 81 = LINEAR); near/far are distance*256 and density is
  * density*1000 (integers, so the KNI layer never touches the float ABI).

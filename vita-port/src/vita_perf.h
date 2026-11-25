@@ -98,6 +98,45 @@ int vita_perf_clock_gpu(void);
  * touched before and it is part of the "why did ARM stay at 333" story. */
 int vita_perf_clock_xbar(void);
 
+/* v04.64: THE 3D FRAME WALL CLOCK, MEASURED IN C SO IT CANNOT POLLUTE THE VM.
+ *
+ * Why a separate channel instead of reusing prepare/total:
+ *   `prepare` measures flip_to_display() only - the letterbox clear, the
+ *   scaled blit and the overlays. The Java side's whole frame (M3G transform,
+ *   skin, shade and the draw calls) has already finished by the time
+ *   flip_to_display() is entered, so `prepare` cannot see it.
+ *   `total` ends at sceDisplayWaitVblankStart(), which pins it to 16.7 ms, so
+ *   it says nothing about how long the CPU took either.
+ *
+ * What is needed to compare JIT against interpreter is "how long did one
+ * complete MIDlet frame take on the CPU", measured somewhere the VM cannot
+ * influence. v3d_present() is that place: it is the C entry for
+ * Graphics3D.releaseTarget(), i.e. the exact end of the Java render pass, and
+ * it does not touch the Java timing code at all.
+ *
+ * Measured as the gap between successive v3d_present() calls, which is the
+ * frame period of the 3D pass - including all of the Java work that produced
+ * it. Values are microseconds, sampled per frame; the averages trail the last
+ * PERF3D_WIN frames.
+ *
+ * Why this matters (log197, NativeCallTest): one System.currentTimeMillis()
+ * costs 57 us on this console, 211x a plain Java static call. Instrumenting
+ * the Java hot path with it measured the instrument, not the code. Anything
+ * measured from here costs one sceKernelGetProcessTimeWide() per frame. */
+void vita_perf_3d_frame(unsigned int frame_us);
+/* period_us = mean frame period, max_us = worst frame in the window,
+ * frames = number of samples in the window (0 until 2 frames ran). */
+void vita_perf_3d_get(unsigned int *period_us, unsigned int *max_us,
+                      unsigned int *frames);
+
+/* v04.64: the pair the caller uses. begin() returns the timestamp, end()
+ * adds the difference to the statistics. Kept as two calls rather than one
+ * wrapping function so the caller can place them around exactly the region it
+ * wants to measure, and so no extra frame is lost when a call returns early. */
+unsigned long long vita_perf_3d_begin(void);
+unsigned long long vita_perf_3d_end(unsigned long long t0, int timed);
+void vita_perf_3d_finish(void);
+
 #ifdef __cplusplus
 }
 #endif

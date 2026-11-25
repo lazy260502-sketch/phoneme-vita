@@ -13,6 +13,8 @@
 #include "vita_gl3d.h"
 #include "vita_sw3d.h"
 #include "vita_crumb.h"
+/* v04.64: the 3D frame wall clock (vita_perf_3d_begin/end). */
+#include "vita_perf.h"
 
 #define V3D_DEFAULTS_CFG "ux0:/data/J2ME00001/defaults.cfg"
 
@@ -195,6 +197,15 @@ void v3d_texture_wrap(int clamp_s, int clamp_t) {
     }
 }
 
+/* v04.62: Texture2D.getBlending() -> texenv (see vita_3d.h).
+ * Only the hardware backend has a GL texenv; the software rasteriser
+ * modulates unconditionally, which is what mode 0 asks for anyway. */
+void v3d_texture_env(int mode) {
+    if (g_backend == V3D_BACKEND_HW) {
+        vita_gl3d_texture_env(mode);
+    }
+}
+
 /* v04.41: M3G Fog (see vita_3d.h). */
 void v3d_fog(int mode, int color, int near256, int far256, int density1000) {
     if (g_backend == V3D_BACKEND_HW) {
@@ -275,10 +286,23 @@ static void sw3d_trace_dump(unsigned long long frame) {
 
 unsigned v3d_present(uint32_t *dst, int dst_stride, int x, int y) {
     static unsigned long long frames = 0;
+    /* v04.64: 3D frame wall clock. v3d_present() is the C entry for
+     * Graphics3D.releaseTarget(), i.e. the end of one complete MIDlet render
+     * pass, so the gap between successive calls is the frame period that
+     * contains all the Java work - which is exactly what a JIT-vs-interpreter
+     * comparison needs. Measured in C, one clock read per frame, so it cannot
+     * perturb the VM the way a Java-side probe does (log197: one
+     * System.currentTimeMillis() = 57 us = 211x a Java static call).
+     *
+     * Both backends and the "no backend" early return go through the single
+     * exit below, so no frame is silently missed. */
+    unsigned long long t3d = vita_perf_3d_begin();
+    unsigned result = 0;
+    int timed = 0;
+
     if (g_backend == V3D_BACKEND_HW) {
-        return vita_gl3d_present(dst, dst_stride, x, y);
-    }
-    if (g_backend == V3D_BACKEND_SW) {
+        result = vita_gl3d_present(dst, dst_stride, x, y, &timed);
+    } else if (g_backend == V3D_BACKEND_SW) {
         unsigned r = vita_sw3d_present(dst, dst_stride, x, y);
         frames++;
         if (frames <= 3 || (frames % 60) == 0) {
@@ -288,9 +312,13 @@ unsigned v3d_present(uint32_t *dst, int dst_stride, int x, int y) {
             sw3d_trace_dump(frames);
         }
         vita_sw3d_trace_arm(frames >= 59 && (frames % 60) == 59 && frames < 400);
-        return r;
+        result = r;
     }
-    return 0;
+    unsigned long long frame_stats_us = vita_perf_3d_end(t3d, timed);
+    if (timed) {
+        vita_gl3d_present_finish(frame_stats_us);
+    }
+    return result;
 }
 
 int v3d_selftest(int frames) {

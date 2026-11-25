@@ -519,3 +519,139 @@ void vita_perf_get(unsigned int *period_us, unsigned int *prepare_us,
         *frames = fp.frames;
     }
 }
+
+/* ====================================================================
+ * v04.64: 3D frame wall clock (see vita_perf.h for why this exists).
+ *
+ * Separate from the `fp` accounting above on purpose: that one measures
+ * flip_to_display(), which starts AFTER the Java render pass has finished.
+ * This one measures the gap between successive v3d_present() calls, so it
+ * contains the entire MIDlet frame - including every Java instruction the
+ * JIT did or did not compile.
+ *
+ * The point of measuring it here rather than in Java: log197's NativeCallTest
+ * showed one System.currentTimeMillis() costs 57 us on this console, 211x a
+ * plain Java static call. Putting 8 of those per submesh into the render loop
+ * measured the instrument instead of the renderer (log196 interpreted that
+ * overhead as "unaccounted render time"). This path costs one
+ * sceKernelGetProcessTimeWide() per frame.
+ * ==================================================================== */
+
+#define PERF3D_WIN 60
+
+extern int vita_perf_jit_enabled(void) __attribute__((weak));
+static struct CompileTiming {
+    unsigned long long us;
+    unsigned int count, max_us;
+} compile_pending, compile_window;
+
+void vita_perf_compile_slice(unsigned long long elapsed) {
+    compile_pending.us += elapsed;
+    compile_pending.count++;
+    if (elapsed > compile_pending.max_us) compile_pending.max_us = (unsigned int)elapsed;
+}
+
+static struct {
+    unsigned long long last_us;      /* time of the previous v3d_present() */
+    unsigned long long acc_us;       /* sum of periods in this window      */
+    unsigned int max_us;             /* worst period in this window        */
+    unsigned int samples;            /* periods in this window             */
+    unsigned int frames;             /* v3d_present() calls since boot     */
+    unsigned int period_last;        /* last period, for the overlay       */
+} fp3d;
+
+void vita_perf_3d_reset(void) {
+    memset(&fp3d, 0, sizeof(fp3d));
+    compile_pending = compile_window = (struct CompileTiming){0};
+}
+
+static void perf_3d_log(const char *kind, unsigned int samples,
+                        unsigned int period_us, unsigned int max_us,
+                        struct CompileTiming timing) {
+    char line[256], period[16], maximum[16];
+    fmt_ms(period, period_us);
+    fmt_ms(maximum, max_us);
+    snprintf(line, sizeof(line), "[PERF] 3d jit=%d n=%u kind=%s samples=%u period=%s max=%s compile_us=%llu compile_n=%u compile_max_us=%u",
+             vita_perf_jit_enabled ? vita_perf_jit_enabled() : -1,
+             fp3d.frames, kind, samples, period, maximum, timing.us,
+             timing.count, timing.max_us);
+    perf_log(line);
+}
+
+static void perf_3d_flush_window(const char *kind) {
+    if (fp3d.samples == 0) return;
+    perf_3d_log(kind, fp3d.samples, (unsigned int)(fp3d.acc_us / fp3d.samples),
+                fp3d.max_us, compile_window);
+    compile_window = (struct CompileTiming){0};
+    fp3d.acc_us = 0;
+    fp3d.samples = fp3d.max_us = 0;
+}
+
+void vita_perf_3d_finish(void) {
+    perf_3d_flush_window("exit");
+    if (fp3d.last_us != 0 && compile_pending.count != 0) {
+        perf_3d_log("exit_pending", 0, 0, 0, compile_pending);
+    }
+    vita_perf_3d_reset();
+}
+
+void vita_perf_3d_frame(unsigned int frame_us) {
+    if (frame_us == 0) {
+        return;
+    }
+    fp3d.period_last = frame_us;
+    fp3d.acc_us += frame_us;
+    if (frame_us > fp3d.max_us) {
+        fp3d.max_us = frame_us;
+    }
+    fp3d.samples++;
+    fp3d.frames++;
+    compile_window.us += compile_pending.us;
+    compile_window.count += compile_pending.count;
+    if (compile_pending.max_us > compile_window.max_us) {
+        compile_window.max_us = compile_pending.max_us;
+    }
+    compile_pending = (struct CompileTiming){0};
+    if (fp3d.samples >= PERF3D_WIN) {
+        perf_3d_flush_window("full");
+    }
+}
+
+void vita_perf_3d_get(unsigned int *period_us, unsigned int *max_us,
+                      unsigned int *frames) {
+    if (period_us != NULL) {
+        *period_us = (fp3d.samples > 0)
+            ? (unsigned int)(fp3d.acc_us / fp3d.samples)
+            : fp3d.period_last;
+    }
+    if (max_us != NULL) {
+        *max_us = fp3d.max_us;
+    }
+    if (frames != NULL) {
+        *frames = fp3d.frames;
+    }
+}
+
+unsigned long long vita_perf_3d_begin(void) {
+    return sceKernelGetProcessTimeWide();
+}
+
+unsigned long long vita_perf_3d_end(unsigned long long t0, int timed) {
+    unsigned long long now = sceKernelGetProcessTimeWide();
+    (void)t0;
+    if (fp3d.last_us == 0) {
+        compile_pending = (struct CompileTiming){0};
+    } else if (now > fp3d.last_us) {
+        unsigned long long elapsed = now - fp3d.last_us;
+        if (elapsed >= 2000000ull) {
+            unsigned int gap_us = elapsed > UINT32_MAX ? UINT32_MAX : (unsigned int)elapsed;
+            perf_3d_flush_window("before_gap");
+            perf_3d_log("gap", 1, gap_us, gap_us, compile_pending);
+            compile_pending = (struct CompileTiming){0};
+        } else {
+            vita_perf_3d_frame((unsigned int)elapsed);
+        }
+    }
+    fp3d.last_us = now;
+    return timed ? sceKernelGetProcessTimeWide() - now : 0;
+}

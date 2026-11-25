@@ -22,6 +22,16 @@
 static int g_active = 0;
 static int g_vgl_started = 0; /* vglInit ran, so vitaGL owns GXM */
 static int g_w = 0, g_h = 0;
+/* v04.71/74: the rectangle M3G is drawing into, in top-left coordinates.
+ * Declared up here because vita_gl3d_begin() (and present(), further down)
+ * both need it; the long explanation is next to vita_gl3d_set_scissor(). */
+static int g_vp_x = 0, g_vp_y = 0, g_vp_w = 0, g_vp_h = 0;
+/* 0 = the title never called setViewport. */
+static int g_vp_seen = 0;
+/* v04.82: set by the first vita_gl3d_clear() of a frame, cleared by present().
+ * A frame may contain several viewports and each one clears; only the first
+ * clear may wipe the whole surface (see vita_gl3d_clear). */
+static int g_frame_cleared = 0;
 static GLuint g_fbo = 0, g_tex = 0, g_depth = 0;
 static uint8_t *g_rb = NULL; /* readback buffer, bottom-up RGBA */
 
@@ -38,9 +48,228 @@ static int g_tex_slot_used[GL3D_MAX_TEXTURES];
 static int g_tex_bound = 0;
 static signed char g_tex_nearest[GL3D_MAX_TEXTURES];   /* v04.29: 1 when the slot's texture was switched to GL_NEAREST */
 static signed char g_tex_clamp[GL3D_MAX_TEXTURES];     /* v04.35: bit0 = wrap S clamped, bit1 = wrap T clamped */
+/* v04.61: 1 when the slot's texture had to be padded up to a power of two.
+ * GLES1 only defines REPEAT sampling for POT textures; see
+ * vita_gl3d_texture_create() for what the padding contains. */
+static signed char g_tex_npot[GL3D_MAX_TEXTURES];
+/* v04.83: UV multiplier per slot, always <= 1. A texture padded from w x h to
+ * pw x ph holds the original image TILED into the pad area, so a UV of u is
+ * no longer the texel u*w of the original: it lands on u*pw. Multiplying by
+ * w/pw restores it exactly (u*pw*w/pw = u*w), which is also correct for a
+ * mesh that tiles, because REPEAT then continues from the same texel.
+ *
+ * v04.62 padded the image but left the UVs alone, so every surface sampled
+ * across the pad - i.e. showed a second copy of the image. Measured on
+ * log206: the frame repeated vertically with a 215 px period, and
+ * (90/128) * 180 * 1.7 = 215.2 for the 120x90 -> 128x128 floor texture.
+ * log196 predates the padding, which is why it was the last good build. */
+static float g_tex_us[GL3D_MAX_TEXTURES];
+static float g_tex_vs[GL3D_MAX_TEXTURES];
+/* slot whose UV multiplier is currently loaded into GL_TEXTURE matrix,
+ * -1 when that matrix is the identity. */
+static int g_tex_mat_slot = -1;
+/* v04.70: how many distinct texture bindings the "gl3d draw#" diagnostic has
+ * reported, and which texture ids it has already reported (indexed by id). */
+static int g_dbg_draw = 0;
+static unsigned char g_dbg_seen[GL3D_MAX_TEXTURES];
+
+/* v04.73: BACKEND PHASE TIMING, BUDGETED.
+ *
+ * The Java side reports per-phase totals ("ptime", "prate"), but it can only
+ * see the boundaries it wraps. Everything inside one drawMesh() call - the
+ * upload of positions/colours/texcoords, the GL state churn, the actual
+ * glDrawArrays and any driver-side stall - shows up there as one number.
+ * log201 measured `drawMesh=751 ms` over 61 submeshes with `preDraw=261 ms` and
+ * could not say which half was the driver, so this times the backend itself.
+ *
+ * Same budget model as the Java probes: the first GL3D_TBUDGET_WINDOWS reporting
+ * windows are measured, then it switches off for good. An always-on timer inside
+ * the draw loop would be the very thing being measured - sceKernelGetProcessTime
+ * costs about 57 us here (measured with NativeCallTest), so two reads per draw
+ * across 61 submeshes is already 7 ms/frame.
+ *
+ * Costs nothing when off: a single int compare per entry. */
+#define GL3D_TBUDGET_WINDOWS 6
+static int  g_t_budget = GL3D_TBUDGET_WINDOWS;
+static int  g_t_frames = 0;
+static unsigned long long g_t_draw = 0;    /* us inside glDrawArrays       */
+static int  g_t_ndraw = 0;
+static struct {
+    unsigned long long readback, diff, copy, report, frame_stats;
+} g_t_present;
+
+static int gl3d_time_on(void) {
+    return g_t_budget > 0;
+}
+
+/* IEEE bit pattern of a float, so a diagnostic can print a texcoord without
+ * going anywhere near Float.toString / printf %f on the target. */
+static unsigned hxbits(float f) {
+    union { float f; unsigned u; } v;
+    v.f = f;
+    return v.u;
+}
+/* v04.70: the ONE texenv mode currently programmed into GLES1.
+ *
+ * -1 = not programmed yet, so the first request always goes through.
+ * This deliberately is not an array: GL_TEXTURE_ENV belongs to the active
+ * texture unit, not to the texture object, and only unit 0 is used. See the
+ * long note above vita_gl3d_texture_env for the regression a per-slot cache
+ * caused (log197: "top and bottom of the model use the same texture"). */
+static signed char g_tex_env_unit0 = -1;
 /* v04.41: last fog state pushed to GL (mode,color,near,far,density). A scene
  * usually has one fog, so this turns "per submesh" into two GL calls total. */
 static int g_fog_last[5] = { -1, -1, -1, -1, -1 };
+
+#define GL3D_DIFF_SAMPLES 900
+static unsigned char *g_diff_prev = NULL;
+static int  g_diff_prev_ok = 0;
+static int  g_diff_budget = GL3D_DIFF_SAMPLES;
+static int  g_diff_frames = 0;
+static int  g_diff_bx0 = 85, g_diff_by0 = 170, g_diff_bx1 = 150, g_diff_by1 = 190;
+static int  g_diff_px = 144, g_diff_py = 178;
+static int  g_diff_cfg_done = 0;
+
+/* v04.92 TEXTURE CHURN PROBE.
+ *
+ * Why: log209's table edge flipped completely (1300/1300 pixels) at two
+ * instants, and BOTH were preceded by a ~2.9 s gap and by two fresh nv=6
+ * quad draws bound to brand-new texture ids (12/13, then 14/15). Two
+ * 120x90 fmt=99 instances with different distinct counts (863 / 878) show
+ * the title does not reuse its wall texture, it builds a new one. So the
+ * question is no longer "does the image change" - it does - but "what does
+ * the build do during those ~2.9 s".
+ *
+ * This records every create/free with the same monotonic clock the frame
+ * probe prints, so the two logs interleave in one timeline:
+ *   gl3d tex create id=N WxH ms=... t=...
+ *   gl3d tex free   id=N      t=...
+ *
+ * Bounded by GL3D_TEXTURE_PROBE_LINES so a title that streams textures
+ * cannot flood the 256-byte crumb buffer. It also keeps a running count of
+ * how many slots exist, which tells "create without free" (leak / churn)
+ * apart from "balanced rebuild". */
+#define GL3D_TEXTURE_PROBE_LINES 64
+static int g_tex_probe_left = GL3D_TEXTURE_PROBE_LINES;
+static int g_tex_live = 0;
+
+/* Milliseconds since the first texture event, matching the frame probe's
+ * microsecond clock so both can be put on one axis. */
+static unsigned long long g_tex_t0 = 0;
+
+static void gl3d_tex_probe(unsigned long long now_us, const char *what,
+                           int id, int w, int h, unsigned long long us) {
+    if (g_tex_t0 == 0) {
+        g_tex_t0 = now_us;
+    }
+    if (g_tex_probe_left <= 0) {
+        return;
+    }
+    g_tex_probe_left--;
+    if (w > 0) {
+        crumb_printf("gl3d tex %s id=%d %dx%d ms=%llu live=%d t=%llu.%03llu",
+                     what, id, w, h, us / 1000ULL, g_tex_live,
+                     (now_us - g_tex_t0) / 1000000ULL,
+                     ((now_us - g_tex_t0) / 1000ULL) % 1000ULL);
+    } else {
+        crumb_printf("gl3d tex %s id=%d live=%d t=%llu.%03llu", what, id,
+                     g_tex_live, (now_us - g_tex_t0) / 1000000ULL,
+                     ((now_us - g_tex_t0) / 1000ULL) % 1000ULL);
+    }
+    if (g_tex_probe_left == 0) {
+        crumb_printf("gl3d tex: probe budget spent (live=%d)", g_tex_live);
+    }
+}
+
+/* v04.87: read the probe window from defaults.cfg so a single real-hardware run
+ * can be aimed at the exact feature under investigation instead of always
+ * measuring the whole surface.
+ *
+ *   m3gdiff=0                 turn the probe off (it is ON by default)
+ *   m3gdiffbox=x0,y0,x1,y1    count inside this rectangle, in the same
+ *                             top-left 240x320 space as setViewport (so the
+ *                             numbers match the "viewport" lines in the log)
+ *   m3gdiffpx=x,y             log this pixel's RGBA at each sampled present
+ *
+ * Deliberately ONE line per key: the whole file is 512 bytes and several other
+ * switches already live there, so a multi-line block would push them out. */
+static void gl3d_diff_read_cfg(void) {
+    char buf[512];
+    SceUID fd;
+    const char *p;
+    int n;
+
+    g_diff_cfg_done = 1;
+    fd = sceIoOpen("ux0:/data/J2ME00001/defaults.cfg", SCE_O_RDONLY, 0);
+    if (fd < 0) {
+        return;
+    }
+    n = sceIoRead(fd, buf, sizeof(buf) - 1);
+    sceIoClose(fd);
+    if (n <= 0) {
+        return;
+    }
+    buf[n] = '\0';
+
+    /* off switch */
+    for (p = buf; (p = strstr(p, "m3gdiff=")) != NULL; p += 8) {
+        if (p == buf || p[-1] == '\n') {
+            if (p[8] == '0') {
+                g_diff_budget = 0;
+            }
+            break;
+        }
+    }
+    /* box: x0,y0,x1,y1 */
+    for (p = buf; (p = strstr(p, "m3gdiffbox=")) != NULL; p += 11) {
+        if (p == buf || p[-1] == '\n') {
+            int v[4], i;
+            const char *q = p + 11;
+            for (i = 0; i < 4; i++) {
+                int sign = 1, val = 0, any = 0;
+                while (*q == ' ') q++;
+                if (*q == '-') { sign = -1; q++; }
+                while (*q >= '0' && *q <= '9') {
+                    val = val * 10 + (*q - '0');
+                    q++;
+                    any = 1;
+                }
+                v[i] = sign * val;
+                if (!any) break;
+                if (*q == ',') q++;
+            }
+            if (i == 4) {
+                g_diff_bx0 = v[0]; g_diff_by0 = v[1];
+                g_diff_bx1 = v[2]; g_diff_by1 = v[3];
+            }
+            break;
+        }
+    }
+    /* single pixel: x,y */
+    for (p = buf; (p = strstr(p, "m3gdiffpx=")) != NULL; p += 10) {
+        if (p == buf || p[-1] == '\n') {
+            int v[2], i;
+            const char *q = p + 10;
+            for (i = 0; i < 2; i++) {
+                int sign = 1, val = 0, any = 0;
+                while (*q == ' ') q++;
+                if (*q == '-') { sign = -1; q++; }
+                while (*q >= '0' && *q <= '9') {
+                    val = val * 10 + (*q - '0');
+                    q++;
+                    any = 1;
+                }
+                v[i] = sign * val;
+                if (!any) break;
+                if (*q == ',') q++;
+            }
+            if (i == 2) {
+                g_diff_px = v[0]; g_diff_py = v[1];
+            }
+            break;
+        }
+    }
+}
 
 int vita_gl3d_active(void) {
     return g_vgl_started;
@@ -147,6 +376,20 @@ void vita_gl3d_begin(void) {
         return;
     }
     glBindFramebuffer(GL_FRAMEBUFFER, g_fbo);
+    /* v04.75: the GL viewport MUST stay the whole surface.
+     *
+     * v04.74 changed this to follow the M3G viewport and that was wrong -
+     * Renderer already maps clip space into the viewport rectangle before
+     * handing the MVP to native (see the "Map clip space into the viewport
+     * rectangle" block: sx = vpDrawW / vpW, plus a translation, premultiplied
+     * into proj). So the geometry arrives here ALREADY squeezed into that band
+     * of the full 240x320 surface, and GL has to rasterise over the full
+     * surface for it to land there.
+     *
+     * Setting glViewport to the band applied the same squeeze twice: a
+     * 240x140 viewport containing content already scaled to 140/320 of the
+     * surface, which is the shrunken 3D window with black borders in log203's
+     * screenshot. */
     glViewport(0, 0, g_w, g_h);
 }
 
@@ -154,8 +397,15 @@ int vita_gl3d_texture_create(const uint32_t *argb, int w, int h) {
     uint8_t *rgba;
     size_t n, i;
     int slot;
+    /* v04.92: clock the whole build. A rebuild of a 120x90 wall texture was
+     * suspected of causing the ~2.9 s stalls that bracket the table-edge
+     * flip in log209; this is the measurement that confirms or kills it. */
+    unsigned long long tx0 = 0;
     if (g_active == 0 || !argb || w <= 0 || h <= 0) {
         return 0;
+    }
+    if (g_tex_probe_left > 0) {
+        tx0 = sceKernelGetProcessTimeWide();
     }
     for (slot = 0; slot < GL3D_MAX_TEXTURES; slot++) {
         if (!g_tex_slot_used[slot]) {
@@ -182,14 +432,95 @@ int vita_gl3d_texture_create(const uint32_t *argb, int w, int h) {
     glBindTexture(GL_TEXTURE_2D, g_tex_slot[slot]);
     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
-    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_REPEAT);
-    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_REPEAT);
+    /* v04.61: NPOT textures were being uploaded verbatim with GL_REPEAT.
+     *
+     * GLES1 (and GLES2 without OES_texture_npot) leaves NPOT sampling
+     * undefined for every wrap mode except CLAMP_TO_EDGE, and 18 of the 19
+     * PNG resources in 极品飞车 are NPOT (123x88, 51x323, 96x106, 250x189,
+     * 78x50, 136x16, 83x44, 166x83, 171x40, 6x70, 240x320 ...). Uploading
+     * them with REPEAT is exactly the "贴图不对" symptom: the GPU is free to
+     * wrap/mirror arbitrary texels in from the opposite edge, so surfaces come
+     * out tiled, smeared or with the wrong sprite in them.
+     *
+     * Pad instead of clamping: M3G defaults Texture2D.setWrapping() to REPEAT,
+     * so forcing CLAMP_TO_EDGE on every NPOT slot would silently change the
+     * game's intended tiling. The pad region is filled by TILING the original
+     * image, not by leaving it transparent or black.
+     *
+     * v04.83 CORRECTION: the original version of this comment claimed that
+     * "scaling the UVs by w/pw would NOT be equivalent". That was wrong, and
+     * leaving the UVs unscaled is exactly what broke the textures from
+     * v04.62 onwards: the GPU sampled across the tiled pad area and drew a
+     * SECOND copy of the image. The equivalence is exact:
+     *   original NPOT + REPEAT at u      -> texel ((u+k) mod 1) * w = (u*w) mod w
+     *   padded POT, UV scaled u*w/pw     -> texel (u*pw*w/pw) = u*w
+     * Both land on the same texel for every u, including tiled meshes, since
+     * the pad holds the same image offset by exactly w. The multiplier is
+     * stored in g_tex_us/g_tex_vs and applied through GL_TEXTURE matrix. */
+    {
+        int pw = 1, ph = 1;
+        while (pw < w) pw <<= 1;
+        while (ph < h) ph <<= 1;
+        if (pw != w || ph != h) {
+            uint8_t *padded = (uint8_t *)malloc((size_t)pw * ph * 4);
+            if (padded != NULL) {
+                int x, y;
+                for (y = 0; y < ph; y++) {
+                    const uint8_t *src = rgba + (size_t)(y % h) * w * 4;
+                    uint8_t *dst = padded + (size_t)y * pw * 4;
+                    /* Replicate the row horizontally, whole copies where
+                     * they fit, so this is ~pw/w memcpys per row rather than
+                     * one per texel. */
+                    for (x = 0; x < pw; x += w) {
+                        int cw = (pw - x < w) ? (pw - x) : w;
+                        memcpy(dst + (size_t)x * 4, src, (size_t)cw * 4);
+                    }
+                }
+                free(rgba);
+                rgba = padded;
+                g_tex_npot[slot] = 0;   /* now POT: REPEAT is fully defined */
+                /* v04.83: remember the ratio the image was enlarged by. The
+                 * pad area holds a TILED copy of the image, so sampling must
+                 * be scaled back or the surface shows that second copy. */
+                g_tex_us[slot] = (float)w / (float)pw;
+                g_tex_vs[slot] = (float)h / (float)ph;
+                w = pw;
+                h = ph;
+            } else {
+                /* Out of memory: upload unpadded and pin the wrap mode to
+                 * CLAMP_TO_EDGE, the only NPOT sampling GLES1 defines. */
+                g_tex_npot[slot] = 1;
+                g_tex_us[slot] = 1.0f;
+                g_tex_vs[slot] = 1.0f;
+            }
+        } else {
+            g_tex_npot[slot] = 0;
+            g_tex_us[slot] = 1.0f;
+            g_tex_vs[slot] = 1.0f;
+        }
+    }
+    {
+        GLint wrap = g_tex_npot[slot] ? GL_CLAMP_TO_EDGE : GL_REPEAT;
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, wrap);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, wrap);
+        g_tex_clamp[slot] = g_tex_npot[slot] ? 3 : 0;
+    }
     glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, w, h, 0, GL_RGBA,
                  GL_UNSIGNED_BYTE, rgba);
     free(rgba);
     g_tex_slot_used[slot] = 1;
     g_tex_nearest[slot] = 0;
-    g_tex_clamp[slot] = 0;
+    /* v04.70: no texenv reset here. glTexImage2D and glBindTexture do not
+     * touch GL_TEXTURE_ENV (it is unit state, not texture-object state), so
+     * uploading a texture cannot invalidate g_tex_env_unit0. The per-slot
+     * reset that used to live here was part of the wrong model described in
+     * vita_gl3d_texture_env. */
+    /* v04.92: report the build cost and the live-slot count. w/h here are the
+     * PADDED dimensions, which is what the caller's size became after the
+     * NPOT step - that difference matters for a 120x90 wall (up to 128x128). */
+    g_tex_live++;
+    gl3d_tex_probe(sceKernelGetProcessTimeWide(), "create", slot + 1, w, h,
+                   (tx0 != 0) ? (sceKernelGetProcessTimeWide() - tx0) : 0);
     return slot + 1;
 }
 
@@ -202,6 +533,24 @@ void vita_gl3d_texture_bind(int handle) {
     g_tex_bound = handle;
     glEnable(GL_TEXTURE_2D);
     glBindTexture(GL_TEXTURE_2D, g_tex_slot[handle - 1]);
+    /* v04.83: apply the pad-area correction for this slot. A texture padded
+     * from w x h to pw x ph holds a TILED copy of the image, so texcoords
+     * must be scaled by w/pw to sample the original layout instead of the
+     * second copy (see where g_tex_us is declared). Doing it through the
+     * GL_TEXTURE matrix leaves the Java-side UVs untouched and costs one
+     * glScalef per texture CHANGE, not per draw. */
+    {
+        int slot = handle - 1;
+        if (g_tex_mat_slot != slot) {
+            glMatrixMode(GL_TEXTURE);
+            glLoadIdentity();
+            if (g_tex_us[slot] != 1.0f || g_tex_vs[slot] != 1.0f) {
+                glScalef(g_tex_us[slot], g_tex_vs[slot], 1.0f);
+            }
+            glMatrixMode(GL_MODELVIEW);
+            g_tex_mat_slot = slot;
+        }
+    }
 }
 
 /* v04.29: set MIN/MAG filter of the texture bound last. Cached per slot so a scene does not re-issue it for every mesh;
@@ -232,6 +581,14 @@ void vita_gl3d_texture_wrap(int clamp_s, int clamp_t) {
         return;
     }
     slot = g_tex_bound - 1;
+    /* v04.61: a texture that could not be padded to a power of two must stay
+     * on CLAMP_TO_EDGE no matter what the Appearance asks for - REPEAT on an
+     * NPOT texture is undefined in GLES1. This is the only case where the
+     * game's requested wrap mode is deliberately overridden; padded textures
+     * (the normal path) never reach here. */
+    if (g_tex_npot[slot]) {
+        want = 3;
+    }
     if (cur[slot] == want) {
         return;
     }
@@ -240,6 +597,110 @@ void vita_gl3d_texture_wrap(int clamp_s, int clamp_t) {
     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T,
                     (want & 2) ? GL_CLAMP_TO_EDGE : GL_REPEAT);
     cur[slot] = (signed char)want;
+}
+
+/* v04.62: M3G Texture2D.getBlending() -> GLES1 texenv.
+ *
+ * The renderer never read this value before, so every texture went through
+ * GLES1's default GL_MODULATE. That is correct for M3G's own default
+ * (FUNC_MODULATE), which is why most scenes looked plausible, but it silently
+ * darkened and tinted everything that asked for FUNC_REPLACE.
+ *
+ * M3G's five modes map onto GLES1 like this (Rs = texture, Rv = shaded vertex
+ * colour, both premultiplied by alpha in the combine stages):
+ *   FUNC_MODULATE -> Rs * Rv                    -> GL_MODULATE
+ *   FUNC_REPLACE  -> Rs                         -> GL_REPLACE
+ *   FUNC_ADD      -> Rs + Rv                    -> COMBINE (ADD)
+ *   FUNC_SUBTRACT -> Rs - Rv                    -> COMBINE (SUBTRACT)
+ *   FUNC_BLEND    -> (1-Rv)*Rs + Rv*blendColour -> COMBINE (INTERPOLATE),
+ *                    approximate: blendColour is a material uniform that
+ *                    GLES1's texenv cannot read, so only the texture/vertex
+ *                    mix is reproduced.
+ *
+ * v04.66: Rv is the VERTEX colour, so the combine stages must name
+ * GL_PRIMARY_COLOR. They used GL_PREVIOUS, which is the previous texture
+ * unit's output - with a single texture unit that is the texture itself, so
+ * FUNC_ADD came out as Rs + Rs (washed out) and FUNC_SUBTRACT as Rs - Rs
+ * (black). Only the COMBINE modes were affected; MODULATE and REPLACE name a
+ * single source and were already right, which is why the default-heavy scenes
+ * looked plausible.
+ *
+ * Cached, but the cache key must be the TEXTURE UNIT, not the texture slot.
+ *
+ * v04.70: this used to keep one entry per texture slot (g_tex_env[slot] with
+ * slot = g_tex_bound - 1) and that is wrong on GLES1: GL_TEXTURE_ENV is state
+ * of the active texture unit, shared by every texture bound to it, not a
+ * property of the texture object. Only unit 0 is ever used here, so there is
+ * exactly ONE texenv mode in effect at any time.
+ *
+ * The failure it caused is exactly the reported symptom ("the top and the
+ * bottom of the model use the same texture"). Sequence:
+ *   bind A, env REPLACE  -> g_tex_env[A] = 1, GL = REPLACE
+ *   bind B, env MODULATE -> g_tex_env[B] = 0, GL = MODULATE
+ *   bind A, env REPLACE  -> g_tex_env[A] == 1 already -> early return,
+ *                           but GL is still MODULATE from B's draw
+ * so A is rendered with B's mode. Every later A draw keeps the wrong mode
+ * because the stale per-slot entry never invalidates. That is a regression
+ * against log196 (v04.60), which never called this function at all and let
+ * everything run on GLES1's default GL_MODULATE.
+ *
+ * MODE_REPLACE also has to disable the colour array's influence, which GL
+ * does for us: GL_REPLACE ignores the incoming vertex colour entirely. */
+void vita_gl3d_texture_env(int mode) {
+    if (!g_active || g_tex_bound <= 0 || g_tex_bound > GL3D_MAX_TEXTURES) {
+        return;
+    }
+    /* single texture unit -> single cached mode */
+    if (g_tex_env_unit0 == (signed char)mode) {
+        return;
+    }
+    g_tex_env_unit0 = (signed char)mode;
+
+    switch (mode) {
+    case 1:                                     /* FUNC_REPLACE */
+        glTexEnvi(GL_TEXTURE_ENV, GL_TEXTURE_ENV_MODE, GL_REPLACE);
+        break;
+    case 2:                                     /* FUNC_ADD: Rs + Rv */
+        glTexEnvi(GL_TEXTURE_ENV, GL_TEXTURE_ENV_MODE, GL_COMBINE);
+        glTexEnvi(GL_TEXTURE_ENV, GL_COMBINE_RGB, GL_ADD);
+        glTexEnvi(GL_TEXTURE_ENV, GL_SRC0_RGB, GL_TEXTURE);
+        glTexEnvi(GL_TEXTURE_ENV, GL_SRC1_RGB, GL_PRIMARY_COLOR);
+        glTexEnvi(GL_TEXTURE_ENV, GL_COMBINE_ALPHA, GL_MODULATE);
+        glTexEnvi(GL_TEXTURE_ENV, GL_SRC0_ALPHA, GL_TEXTURE);
+        glTexEnvi(GL_TEXTURE_ENV, GL_SRC1_ALPHA, GL_PRIMARY_COLOR);
+        break;
+    case 3:                                     /* FUNC_SUBTRACT: Rs - Rv */
+        glTexEnvi(GL_TEXTURE_ENV, GL_TEXTURE_ENV_MODE, GL_COMBINE);
+        glTexEnvi(GL_TEXTURE_ENV, GL_COMBINE_RGB, GL_SUBTRACT);
+        glTexEnvi(GL_TEXTURE_ENV, GL_SRC0_RGB, GL_TEXTURE);
+        glTexEnvi(GL_TEXTURE_ENV, GL_SRC1_RGB, GL_PRIMARY_COLOR);
+        glTexEnvi(GL_TEXTURE_ENV, GL_COMBINE_ALPHA, GL_MODULATE);
+        glTexEnvi(GL_TEXTURE_ENV, GL_SRC0_ALPHA, GL_TEXTURE);
+        glTexEnvi(GL_TEXTURE_ENV, GL_SRC1_ALPHA, GL_PRIMARY_COLOR);
+        break;
+    case 4:                                     /* FUNC_BLEND */
+        /* (1-Rv)*Rs + Rv*blendColour, with Rv the shaded vertex colour.
+         * GLES1's texenv cannot read blendColour (it is a per-material uniform,
+         * not a texenv source) so the second term is out of reach. INTERPOLATE
+         * still captures the shape of the formula - it mixes the texture with
+         * the vertex colour by the texture's own alpha - which is much closer
+         * than MODULATE: the fallback used to multiply the two, i.e. it always
+         * darkened instead of interpolating. log197's CAPCOM title calls
+         * setBlending(FUNC_BLEND) (see the note in Texture2D.java), so this
+         * path is exercised, not theoretical. */
+        glTexEnvi(GL_TEXTURE_ENV, GL_TEXTURE_ENV_MODE, GL_COMBINE);
+        glTexEnvi(GL_TEXTURE_ENV, GL_COMBINE_RGB, GL_INTERPOLATE);
+        glTexEnvi(GL_TEXTURE_ENV, GL_SRC0_RGB, GL_TEXTURE);
+        glTexEnvi(GL_TEXTURE_ENV, GL_SRC1_RGB, GL_PRIMARY_COLOR);
+        glTexEnvi(GL_TEXTURE_ENV, GL_SRC2_RGB, GL_TEXTURE);
+        break;
+    case 0:                                     /* FUNC_MODULATE */
+        glTexEnvi(GL_TEXTURE_ENV, GL_TEXTURE_ENV_MODE, GL_MODULATE);
+        break;
+    default:                                    /* unknown: GLES1's default */
+        glTexEnvi(GL_TEXTURE_ENV, GL_TEXTURE_ENV_MODE, GL_MODULATE);
+        break;
+    }
 }
 
 /* v04.41: M3G Fog. GLES1 has real fog, so this is the accurate path; the
@@ -289,6 +750,16 @@ void vita_gl3d_texture_free(int handle) {
     }
     glDeleteTextures(1, &g_tex_slot[handle - 1]);
     g_tex_slot_used[handle - 1] = 0;
+    /* v04.83: the slot is gone, so any UV multiplier loaded for it is stale.
+     * Drop the cached identity claim; texture_bind() sets it up again. */
+    g_tex_mat_slot = -1;
+    /* v04.92: pair with the create line. A create that is never followed by a
+     * free means the title keeps building new instances (churn), which is what
+     * log209's two 120x90 walls with different distinct counts looked like. */
+    if (g_tex_live > 0) {
+        g_tex_live--;
+    }
+    gl3d_tex_probe(sceKernelGetProcessTimeWide(), "free", handle, 0, 0, 0);
     if (g_tex_bound == handle) {
         vita_gl3d_texture_bind(0);
     }
@@ -370,12 +841,43 @@ void vita_gl3d_set_state(int cull, int blend, int depth_test, int depth_write,
     }
 }
 
+/* v04.71: the rectangle M3G is actually drawing into, in top-left coordinates.
+ *
+ * vita_gl3d_present() used to copy the WHOLE GL surface (g_w x g_h) back to
+ * the target at (0,0), ignoring this. A title whose viewport is a band
+ * (log201: vp=0,105 240x140) therefore had its 3D scene stamped over the full
+ * 240x320, overlapping the 2D UI above it - the reported "the top half and the
+ * bottom half show the same thing". The GL surface is always the size of the M3G
+ * target; only this rectangle is the part the title asked for.
+ *
+ * (the variables themselves are declared at the top of the file, because
+ * vita_gl3d_begin() also uses them for glViewport - v04.74) */
+
 void vita_gl3d_set_scissor(int x, int y, int w, int h) {
     if (!g_active) {
         return;
     }
+    g_vp_seen = 1;
+    /* remember it for present(); clamp to the surface so a bad rect from the
+     * title cannot walk the copy loop off the end */
+    if (x < 0) { w += x; x = 0; }
+    if (y < 0) { h += y; y = 0; }
+    if (x + w > g_w) w = g_w - x;
+    if (y + h > g_h) h = g_h - y;
+    if (w < 0) w = 0;
+    if (h < 0) h = 0;
+    g_vp_x = x; g_vp_y = y; g_vp_w = w; g_vp_h = h;
+
     if (x == 0 && y == 0 && w == g_w && h == g_h) {
         glDisable(GL_SCISSOR_TEST);
+        return;
+    }
+    if (w <= 0 || h <= 0) {
+        /* nothing to draw (Graphics3D sends 0,0,0,0 for "outside the target").
+         * Leaving SCISSOR_TEST enabled with an empty rect is correct: it makes
+         * every draw a no-op. */
+        glEnable(GL_SCISSOR_TEST);
+        glScissor(0, 0, 0, 0);
         return;
     }
     glEnable(GL_SCISSOR_TEST);
@@ -388,6 +890,42 @@ void vita_gl3d_draw_uv(const float *pos3, const float *uv2,
     int tex = g_tex_bound && uv2 != NULL;
     if (!g_active) {
         return;
+    }
+    /* v04.70: log201 showed the first-12-draws window is useless for a title
+     * that runs several rounds: 极品飞车 was round 3, so g_dbg_draw was already
+     * past 12 and NOTHING from the game being debugged was ever sampled. Switch
+     * to "report each distinct texture binding once", which covers every round
+     * and every texture no matter how many draws come before it.
+     *
+     * What each field decides:
+     *   bound=0        -> no texture bound: vertex colour only. A flat fill is
+     *                     then correct GL behaviour and the bug is upstream.
+     *   tex=0          -> bound but uv2 == NULL, so we disable GL_TEXTURE_2D on
+     *                     purpose (see the note below).
+     *   bound>0 tex=1  -> the backend is told to texture; the loss is in the
+     *                     sampler state (texenv / wrap / filter / sample UVs).
+     * uv0/uv1 are the first two texcoords as IEEE bits: enough to see whether
+     * they vary at all and whether they sit inside [0,1]. Never floats -
+     * Float.toString throws on this VM. */
+    {
+        unsigned tid = (g_tex_bound > 0 && g_tex_bound <= GL3D_MAX_TEXTURES)
+                           ? (unsigned)g_tex_slot[g_tex_bound - 1] : 0u;
+        if (tid == 0 || !g_dbg_seen[tid & (GL3D_MAX_TEXTURES - 1)]) {
+            if (tid != 0) {
+                g_dbg_seen[tid & (GL3D_MAX_TEXTURES - 1)] = 1;
+            }
+            if (g_dbg_draw < 40) {
+                g_dbg_draw++;
+                crumb_printf("gl3d draw#%d bound=%d tex=%d nv=%d uv=%d texid=%u",
+                             g_dbg_draw, g_tex_bound, tex, nverts,
+                             (uv2 != NULL) ? 1 : 0, tid);
+                if (uv2 != NULL && nverts >= 2) {
+                    crumb_printf("gl3d draw#%d uv0=%08x,%08x uv1=%08x,%08x",
+                                 g_dbg_draw, hxbits(uv2[0]), hxbits(uv2[1]),
+                                 hxbits(uv2[2]), hxbits(uv2[3]));
+                }
+            }
+        }
     }
     /* v04.10: a mesh can carry a texture WITHOUT texture coordinates.
      * Renderer.drawMesh() passes `(texHandle != 0) ? uv : null`, so the
@@ -413,7 +951,15 @@ void vita_gl3d_draw_uv(const float *pos3, const float *uv2,
             glDisable(GL_TEXTURE_2D);
         }
     }
-    glDrawArrays(GL_TRIANGLES, 0, nverts);
+    {
+        /* v04.73: time the submit itself (see the note at g_t_draw). */
+        unsigned long long td0 = gl3d_time_on() ? sceKernelGetProcessTimeWide() : 0;
+        glDrawArrays(GL_TRIANGLES, 0, nverts);
+        if (gl3d_time_on()) {
+            g_t_draw += sceKernelGetProcessTimeWide() - td0;
+            g_t_ndraw++;
+        }
+    }
     if (g_tex_bound) {
         glDisableClientState(GL_TEXTURE_COORD_ARRAY);
         glEnable(GL_TEXTURE_2D);
@@ -422,11 +968,99 @@ void vita_gl3d_draw_uv(const float *pos3, const float *uv2,
     glDisableClientState(GL_VERTEX_ARRAY);
 }
 
-unsigned vita_gl3d_present(uint32_t *dst, int dst_stride, int x, int y) {
-    unsigned long long t0, t1;
+static unsigned gl3d_diff_rgba(const unsigned char *pixel) {
+    return ((unsigned)pixel[0] << 24) | ((unsigned)pixel[1] << 16)
+         | ((unsigned)pixel[2] << 8) | pixel[3];
+}
+
+static void gl3d_diff_sample(unsigned long long timestamp) {
+    int left, top, right, bottom, changed = 0;
+    int worst_delta = 0, worst_x = -1, worst_y = -1;
+    unsigned before = 0, after = 0, sample = 0;
+    size_t pixels;
+    unsigned char *previous;
+
+    if (g_diff_budget <= 0 || g_w != 240 || g_h != 320 || !g_vp_seen
+        || g_vp_x != 0 || g_vp_y != 40 || g_vp_w != 240 || g_vp_h != 180) {
+        g_diff_prev_ok = 0;
+        return;
+    }
+    if (!g_diff_cfg_done) {
+        gl3d_diff_read_cfg();
+    }
+    if (g_diff_budget <= 0) {
+        return;
+    }
+
+    left = g_diff_bx0 > 0 ? g_diff_bx0 : 0;
+    top = g_diff_by0 > g_vp_y ? g_diff_by0 : g_vp_y;
+    right = g_diff_bx1 < g_w ? g_diff_bx1 : g_w;
+    bottom = g_diff_by1 < g_vp_y + g_vp_h ? g_diff_by1 : g_vp_y + g_vp_h;
+    if (left >= right || top >= bottom) {
+        crumb_printf("gl3d diff: empty box in gameplay viewport");
+        g_diff_budget = 0;
+        return;
+    }
+    pixels = (size_t)(right - left) * (bottom - top);
+    if (g_diff_prev == NULL) {
+        g_diff_prev = malloc(pixels * 4);
+        if (g_diff_prev == NULL) {
+            crumb_printf("gl3d diff: shadow box malloc failed");
+            g_diff_budget = 0;
+            return;
+        }
+        crumb_printf("gl3d diff: vp=0,40 240x180 box=%d,%d..%d,%d budget=%d",
+                     left, top, right, bottom, g_diff_budget);
+    }
+
+    previous = g_diff_prev;
+    for (int row = top; row < bottom; row++) {
+        const unsigned char *pixel = g_rb + ((size_t)(g_h - 1 - row) * g_w + left) * 4;
+        for (int col = left; col < right; col++, pixel += 4, previous += 4) {
+            if (g_diff_prev_ok && memcmp(pixel, previous, 4) != 0) {
+                int delta = 0;
+                changed++;
+                for (int channel = 0; channel < 4; channel++) {
+                    int component = abs((int)pixel[channel] - previous[channel]);
+                    if (component > delta) delta = component;
+                }
+                if (delta > worst_delta) {
+                    worst_delta = delta;
+                    worst_x = col;
+                    worst_y = row;
+                    before = gl3d_diff_rgba(previous);
+                    after = gl3d_diff_rgba(pixel);
+                }
+            }
+            memcpy(previous, pixel, 4);
+        }
+    }
+
+    int sample_valid = g_diff_px >= 0 && g_diff_px < g_w
+                    && g_diff_py >= g_vp_y && g_diff_py < g_vp_y + g_vp_h;
+    if (sample_valid) {
+        sample = gl3d_diff_rgba(g_rb + ((size_t)(g_h - 1 - g_diff_py) * g_w + g_diff_px) * 4);
+    }
+    crumb_printf("gl3d diff#%d us=%llu prev=%d changed=%d/%u px=%d,%d valid=%d rgba=%08x "
+                 "worst=%d,%d delta=%d %08x->%08x",
+                 ++g_diff_frames, timestamp, g_diff_prev_ok, changed, (unsigned)pixels,
+                 g_diff_px, g_diff_py, sample_valid, sample,
+                 worst_x, worst_y, worst_delta, before, after);
+    g_diff_prev_ok = 1;
+    if (--g_diff_budget == 0) {
+        free(g_diff_prev);
+        g_diff_prev = NULL;
+        crumb_printf("gl3d diff: sampling complete");
+    }
+}
+
+unsigned vita_gl3d_present(uint32_t *dst, int dst_stride, int x, int y, int *timed) {
+    unsigned long long t0, t1, copy_start = 0;
+    *timed = 0;
     if (!g_active || !dst) {
         return 0;
     }
+    *timed = gl3d_time_on();
     t0 = sceKernelGetProcessTimeWide();
     /* v03.42: REVERTED the v03.39 "read back only the scissor rectangle".
      *
@@ -447,8 +1081,35 @@ unsigned vita_gl3d_present(uint32_t *dst, int dst_stride, int x, int y) {
      * Reading the full surface again keeps the frame fully defined for the cost
      * of one extra glReadPixels, which the numbers say was free anyway. */
     glReadPixels(0, 0, g_w, g_h, GL_RGBA, GL_UNSIGNED_BYTE, g_rb);
+    /* v04.82: present() is the frame boundary, so the next frame's first
+     * clear() may wipe the whole surface again (see vita_gl3d_clear). */
+    g_frame_cleared = 0;
     t1 = sceKernelGetProcessTimeWide();
-    /* GL rows are bottom-up; the 2D framebuffer is top-down. */
+    gl3d_diff_sample(t1);
+    if (*timed) {
+        copy_start = sceKernelGetProcessTimeWide();
+        g_t_present.readback += t1 - t0;
+        g_t_present.diff += copy_start - t1;
+    }
+    /* GL rows are bottom-up; the 2D framebuffer is top-down.
+     *
+     * v04.77: back to copying the WHOLE surface, which is what log196 (v04.60)
+     * did and what those screenshots were correct with.
+     *
+     * v04.71 restricted this to the M3G viewport rectangle and that was a
+     * misdiagnosis. Renderer already squeezes clip space into the viewport
+     * (sx = vpDrawW / vpW premultiplied into proj), so the 3D content sits
+     * inside that band of the full 240x320 surface, and the band is also what
+     * SCISSOR_TEST limits glClear to. Copying only the band therefore took the
+     * right pixels - but it made present() depend on g_vp_*, and g_vp_* is
+     * overwritten with the FULL surface every time bindTarget() calls
+     * setScissor(0,0,vpW,vpH). Whenever a frame did not re-issue
+     * setViewport() the copy fell back to the whole surface anyway, so the
+     * restriction bought nothing and changed behaviour between frames.
+     *
+     * Copying everything is well defined: the rows outside the scissor keep
+     * whatever was last drawn there, exactly as they did before v04.71, and the
+     * 2D layer paints the surrounding UI over them. */
     {
         int row;
         for (row = 0; row < g_h; row++) {
@@ -456,7 +1117,74 @@ unsigned vita_gl3d_present(uint32_t *dst, int dst_stride, int x, int y) {
                    g_rb + (size_t)(g_h - 1 - row) * g_w * 4, (size_t)g_w * 4);
         }
     }
+    /* v04.73: one report per present() is a natural window boundary - a title
+     * calls present once per frame, and the Java side's "ptime" uses the same
+     * frame count, so the two lines can be read side by side.
+     *
+     * The numbers that matter: us/draw is how long ONE glDrawArrays takes. If
+     * that is hundreds of microseconds while nv is a few hundred vertices, the
+     * GPU is being stalled by something else (a readback, a texture upload, a
+     * state change); if it scales with nv, the frame is geometry-bound and the
+     * fix is fewer vertices, not fewer calls.
+     *
+     * Budget: GL3D_TBUDGET_WINDOWS windows, then this goes quiet for the rest
+     * of the session. */
+    if (*timed) {
+        unsigned long long report_start = sceKernelGetProcessTimeWide();
+        g_t_present.copy += report_start - copy_start;
+        g_t_frames++;
+        if (g_t_frames % 20 == 0) {
+            unsigned long long ud = (g_t_ndraw > 0) ? (g_t_draw / (unsigned)g_t_ndraw) : 0;
+            /* v04.81 DIAGNOSTIC: classify what the GPU actually produced.
+             * log205 shows solid white silhouettes over black with no texture
+             * detail, while crumb.log proves a distinct texture is bound for
+             * every draw. Guessing at texenv/wrap/filter keeps failing, so
+             * measure the framebuffer:
+             *   all black          -> nothing drawn
+             *   only black/white   -> sampler returns a constant, texture never
+             *                         sampled (TEXTURE_2D off / unit / texcoords)
+             *   many other colours -> 3D fine, loss is later (blit/2D overpaint)
+             */
+            int y0 = (g_vp_seen && g_vp_h > 0) ? g_vp_y : 0;
+            int y1 = (g_vp_seen && g_vp_h > 0) ? (g_vp_y + g_vp_h) : g_h;
+            int nblack = 0, nwhite = 0, nother = 0, firstOther = 0, k;
+            if (y0 < 0) y0 = 0;
+            if (y1 > g_h) y1 = g_h;
+            for (k = y0; k < y1; k++) {
+                const unsigned char *p = g_rb + (size_t)k * g_w * 4;
+                int j;
+                for (j = 0; j < g_w; j++) {
+                    unsigned r = p[j*4], gq = p[j*4+1], b = p[j*4+2];
+                    if (r == 0 && gq == 0 && b == 0) nblack++;
+                    else if (r > 0xE0 && gq > 0xE0 && b > 0xE0) nwhite++;
+                    else { nother++; if (firstOther == 0) firstOther = (int)((r<<16)|(gq<<8)|b); }
+                }
+            }
+            crumb_printf("gl3d t window_frames=20: draws=%d draw_us_sum=%llu (%llu us/draw) "
+                         "present_last_us=%u n=%dx%d fb y=%d..%d black=%d white=%d other=%d first=%06x",
+                         g_t_ndraw, g_t_draw, ud, (unsigned)(t1 - t0), g_w, g_h,
+                         y0, y1, nblack, nwhite, nother, firstOther);
+            g_t_draw = 0;
+            g_t_ndraw = 0;
+            g_t_budget--;
+            if (g_t_budget == 0) {
+                crumb_printf("gl3d t: budget spent, backend timing OFF");
+            }
+            g_t_present.report += sceKernelGetProcessTimeWide() - report_start;
+        }
+    }
     return (unsigned)(t1 - t0);
+}
+
+void vita_gl3d_present_finish(unsigned long long frame_stats_us) {
+    g_t_present.frame_stats += frame_stats_us;
+    if (g_t_frames % 20 != 0) return;
+
+    crumb_printf("gl3d present split frames=%d samples=20 us_sum: "
+                 "readback=%llu diff=%llu copy=%llu gl_report=%llu frame_stats=%llu",
+                 g_t_frames, g_t_present.readback, g_t_present.diff,
+                 g_t_present.copy, g_t_present.report, g_t_present.frame_stats);
+    memset(&g_t_present, 0, sizeof(g_t_present));
 }
 
 void vita_gl3d_clear(uint32_t rgba, int clear_depth, int clear_color) {
@@ -475,8 +1203,37 @@ void vita_gl3d_clear(uint32_t rgba, int clear_depth, int clear_color) {
     if (clear_depth) {
         bits |= GL_DEPTH_BUFFER_BIT;
     }
+    /* v04.82: glClear is affected by GL_SCISSOR_TEST, and that is what broke
+     * the two-viewport layout.
+     *
+     * 生化危机 paints two viewports per frame: 0,40 240x180 for the main view
+     * and 0,105 240x140 for the floor map below it. setViewport() -> scissor,
+     * so each clear() only erased its own band while the other band kept the
+     * PREVIOUS viewport's pixels. Measured from the screenshots: in log196 (the
+     * build that looked right) the two halves are 41% similar, i.e. they really
+     * show different things, while log205 is 93% similar - the lower band came
+     * out as a copy of the upper one.
+     *
+     * Only the FIRST clear of a frame may clear the whole surface, though:
+     * later viewports in the same frame must not erase what was already drawn
+     * (that would leave only the last viewport visible). g_frame_cleared is
+     * reset in present(), which is the frame boundary.
+     *
+     * Clearing everything on the first call is safe because Renderer maps clip
+     * space into the viewport rectangle before handing over the MVP, so nothing
+     * is ever drawn outside the bands; the untouched rows hold the clear colour
+     * until the 2D layer paints the surrounding UI over them. */
     if (bits != 0) {
-        glClear(bits);
+        if (!g_frame_cleared) {
+            g_frame_cleared = 1;
+            glDisable(GL_SCISSOR_TEST);
+            glClear(bits);
+            /* leave SCISSOR_TEST disabled: present() copies the full surface,
+             * and the draws that follow are already limited by the viewport
+             * mapping in the MVP. */
+        } else {
+            glClear(bits);
+        }
     }
 }
 
