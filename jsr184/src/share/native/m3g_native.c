@@ -45,6 +45,10 @@ extern int v3d_texture_create(const uint32_t *argb, int w, int h) M3G_WEAK;
 extern void v3d_texture_bind(int handle) M3G_WEAK;
 extern void v3d_texture_filter(int nearest) M3G_WEAK;
 extern void v3d_texture_wrap(int clamp_s, int clamp_t) M3G_WEAK;
+/* v04.62: M3G Texture2D.getBlending() -> texenv. 0=MODULATE (GL default),
+ * 1=REPLACE, 2=ADD, 3=SUBTRACT, 4=BLEND. Weak like the rest, so a build
+ * whose backend predates this simply keeps GL's MODULATE. */
+extern void v3d_texture_env(int mode) M3G_WEAK;
 /* v04.41: M3G Fog (mode, 0xRRGGBB, near*256, far*256, density*1000). */
 extern void v3d_fog(int mode, int color, int near256, int far256,
                     int density1000) M3G_WEAK;
@@ -53,6 +57,13 @@ extern void v3d_draw_uv(const float *pos3, const float *uv2,
                         const uint8_t *rgba, int nverts) M3G_WEAK;
 extern void v3d_set_scissor(int x, int y, int w, int h) M3G_WEAK;
 extern unsigned v3d_present(uint32_t *dst, int dst_stride, int x, int y) M3G_WEAK;
+
+static unsigned long long pt_now_us(void);
+static unsigned long long draw_copy_us, draw_expand_us, draw_total_us;
+static unsigned draw_samples, draw_calls;
+extern void vita_perf_3d_reset(void) M3G_WEAK;
+extern int vita_perf_jit_enabled(void) M3G_WEAK;
+extern void crumb_printf(const char *, ...) M3G_WEAK;
 
 /* v03.22: the size of the drawing surface that a Graphics target refers to.
  *
@@ -238,6 +249,9 @@ Java_com_sun_m3g_NativeBridge_init(void)
     }
     g_w = (int)width;
     g_h = (int)height;
+    draw_copy_us = draw_expand_us = draw_total_us = 0;
+    draw_samples = draw_calls = 0;
+    if (vita_perf_3d_reset) vita_perf_3d_reset();
     if (g_frame == NULL) {
         g_frame = (uint32_t *)malloc((size_t)g_w * g_h * sizeof(uint32_t));
         if (g_frame == NULL) {
@@ -440,8 +454,12 @@ Java_com_sun_m3g_NativeBridge_draw(void)
     int nverts, nidx = 0, n;
     int expanded = 0;
     jint indexCount, texHandle;
-    int texNearest, texWrap;
+    int texNearest, texWrap, texEnv;
     int hasUv;
+    unsigned long long start = (draw_calls < 120 ||
+                                (draw_calls >= 360 && draw_calls < 480))
+                                   ? pt_now_us() : 0;
+    unsigned long long copy_start = 0, expand_start = 0;
 
     KNI_StartHandles(4);
     KNI_DeclareHandle(pos3);
@@ -456,6 +474,7 @@ Java_com_sun_m3g_NativeBridge_draw(void)
     texHandle = KNI_GetParameterAsInt(6);
     texNearest = (int)((texHandle >> 16) & 1);      /* v04.29: Renderer packs FILTER_NEAREST above the handle */
     texWrap = (int)((texHandle >> 17) & 3);         /* v04.35: bit1 = wrap S clamp, bit2 = wrap T clamp */
+    texEnv = (int)((texHandle >> 19) & 7);          /* v04.62: Texture2D blending */
     texHandle &= 0xFFFF;
 
     do {
@@ -467,6 +486,7 @@ Java_com_sun_m3g_NativeBridge_draw(void)
         if (nverts <= 0 || nverts > M3G_MAX_VERTS || !ensure_v(nverts)) {
             break;
         }
+        if (start) copy_start = pt_now_us();
         KNI_GetRawArrayRegion(pos3, 0, nverts * 12, (jbyte *)g_pos);
         KNI_GetRawArrayRegion(rgba, 0, nverts * 4, (jbyte *)g_col);
 
@@ -474,6 +494,7 @@ Java_com_sun_m3g_NativeBridge_draw(void)
         if (hasUv) {
             KNI_GetRawArrayRegion(uv2, 0, nverts * 8, (jbyte *)g_uv);
         }
+        if (start) draw_copy_us += pt_now_us() - copy_start;
 
         n = nverts;
         if (!KNI_IsNullHandle(indices) && indexCount > 0) {
@@ -486,7 +507,12 @@ Java_com_sun_m3g_NativeBridge_draw(void)
             }
             nidx -= nidx % 3;          /* whole triangles only */
             if (nidx > 0 && ensure_i(nidx)) {
+                if (start) copy_start = pt_now_us();
                 KNI_GetRawArrayRegion(indices, 0, nidx * 4, (jbyte *)g_idx);
+                if (start) {
+                    draw_copy_us += pt_now_us() - copy_start;
+                    expand_start = pt_now_us();
+                }
                 /* v03.31: EXPAND the indices. This used to read the indices
                  * into g_idx and then never look at them: the backends take a
                  * plain triangle LIST (vertex i, i+1, i+2 form a triangle), so
@@ -504,6 +530,7 @@ Java_com_sun_m3g_NativeBridge_draw(void)
                 } else {
                     n = 0;
                 }
+                if (start) draw_expand_us += pt_now_us() - expand_start;
             } else {
                 n = 0;
             }
@@ -519,6 +546,9 @@ Java_com_sun_m3g_NativeBridge_draw(void)
             if (v3d_texture_wrap != NULL) {
                 v3d_texture_wrap(texWrap & 1, (texWrap >> 1) & 1);
             }
+            if (v3d_texture_env != NULL) {
+                v3d_texture_env(texEnv);
+            }
         }
         if (expanded) {
             v3d_draw_uv(g_xpos, hasUv ? g_xuv : NULL, g_xcol, n);
@@ -526,6 +556,23 @@ Java_com_sun_m3g_NativeBridge_draw(void)
             v3d_draw_uv(g_pos, hasUv ? g_uv : NULL, g_col, n);
         }
     } while (0);
+
+    if (start) {
+        draw_total_us += pt_now_us() - start;
+        if (++draw_samples == 20) {
+            if (crumb_printf) {
+                crumb_printf("[m3g] draw native jit=%d calls=%u us/call: copy=%llu expand=%llu total=%llu n=20",
+                             vita_perf_jit_enabled ? vita_perf_jit_enabled() : -1,
+                             draw_calls + 1, draw_copy_us / 20,
+                             draw_expand_us / 20, draw_total_us / 20);
+            }
+            fprintf(stderr, "[m3g] draw native calls=%u us/call: copy=%llu expand=%llu total=%llu n=20\n",
+                    draw_calls + 1, draw_copy_us / 20, draw_expand_us / 20, draw_total_us / 20);
+            draw_copy_us = draw_expand_us = draw_total_us = 0;
+            draw_samples = 0;
+        }
+    }
+    draw_calls++;
 
     KNI_EndHandles();
     KNI_ReturnVoid();
@@ -934,14 +981,30 @@ Java_com_sun_m3g_NativeBridge_present(void)
         if (g_out == NULL) {
             break;
         }
-        /* A8B8G8R8 -> 0xAARRGGBB for Graphics.drawRGB(). */
+        /* A8B8G8R8 -> 0xAARRGGBB for Graphics.drawRGB().
+         *
+         * v04.72: no-branch bit rotation instead of four extracts.
+         *
+         * Measured on device: `present split us/frame: v3d=6847 (backend says
+         * 6073) conv=2051 copy=604 n=76800`. So this loop is 2.05 ms of a
+         * ~9.5 ms present, i.e. 15% of the whole frame's CPU time at 5-14 fps,
+         * for 76800 pixels.
+         *
+         * A8B8G8R8 (as v3d_present wrote it) in a little-endian uint32_t is
+         * bytes R,G,B,A from the low byte up. The target AARRGGBB is A,R,G,B
+         * from the high byte down - so only the R and B bytes trade places
+         * while A and G stay put. That is a single R/B swap:
+         *     keep  0xFF00FF00  (A and G)
+         *     move  0x00FF0000 -> 0x000000FF   (B down)
+         *     move  0x000000FF -> 0x00FF0000   (R up)
+         * Three masks, two shifts, two ORs, no branches, and the compiler
+         * vectorises it (NEON) instead of doing four independent extracts per
+         * pixel. Same result as the previous byte-by-byte version. */
         for (i = 0; i < n; i++) {
             uint32_t v = g_frame[i];
-            unsigned a = (v >> 24) & 0xFF;
-            unsigned b = (v >> 16) & 0xFF;
-            unsigned g = (v >> 8) & 0xFF;
-            unsigned r = v & 0xFF;
-            g_out[i] = (jint)((a << 24) | (r << 16) | (g << 8) | b);
+            g_out[i] = (jint)((v & 0xFF00FF00u)
+                            | ((v & 0x00FF0000u) >> 16)
+                            | ((v & 0x000000FFu) << 16));
         }
         pt2 = pt_now_us();
         KNI_SetRawArrayRegion(argb, 0, n * 4, (const jbyte *)g_out);

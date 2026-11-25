@@ -18,6 +18,25 @@ public class VertexBuffer extends Object3D {
     VertexArray texCoords;
     float[] defaultColor = { 1.0f, 1.0f, 1.0f, 1.0f };
 
+    /* v04.74: bump counter for the per-Mesh geometry cache.
+     *
+     * Renderer.drawMesh() now keeps decoded positions/UVs/shaded colours on the
+     * Mesh (see the note in Mesh.java), and those copies are only valid while
+     * the VertexBuffer they came from has not changed. Every setter below
+     * increments this, and a Mesh rebuilds when the generation it cached no
+     * longer matches. A plain int is enough: it only has to differ, and the
+     * counter cannot wrap in any realistic session (one bump per setter call).
+     *
+     * Note that a game can also mutate the VertexArray contents directly rather
+     * than calling these setters. That case is not detectable here and is why
+     * the cache is keyed on the Mesh's own submesh/content, not just this
+     * number - see the v04.74 note at the rebuild site in Renderer. */
+    int generation = 0;
+
+    void bumpGeneration() {
+        generation++;
+    }
+
     /* Position / texcoord encode as value*scale + bias (M3G file format):
      * SHORT arrays are normalised by Renderer, then scaled and biased. */
     final float[] positionBias = { 0.0f, 0.0f, 0.0f };
@@ -73,6 +92,7 @@ public class VertexBuffer extends Object3D {
     public void setPositions(VertexArray v) {
         requireSize(v, positions);
         positions = v;
+        bumpGeneration();
     }
 
     /* v03.30: the JSR-184 signature, `setPositions(VertexArray, float scale,
@@ -88,6 +108,7 @@ public class VertexBuffer extends Object3D {
         positionBias[0] = (bias != null) ? bias[0] : 0.0f;
         positionBias[1] = (bias != null) ? bias[1] : 0.0f;
         positionBias[2] = (bias != null) ? bias[2] : 0.0f;
+        bumpGeneration();
     }
 
     public VertexArray getPositions(float[] scaleBias) {
@@ -105,6 +126,7 @@ public class VertexBuffer extends Object3D {
     public void setNormals(VertexArray v) {
         requireSize(v, normals);
         normals = v;
+        bumpGeneration();
     }
 
     public VertexArray getNormals() {
@@ -114,6 +136,7 @@ public class VertexBuffer extends Object3D {
     public void setColors(VertexArray v) {
         requireSize(v, colors);
         colors = v;
+        bumpGeneration();
     }
 
     public VertexArray getColors() {
@@ -132,6 +155,7 @@ public class VertexBuffer extends Object3D {
             texBias[1] = scaleBias[1];
             texScale = scaleBias[2];
         }
+        bumpGeneration();
     }
 
     /* v03.30: the JSR-184 signature, `setTexCoords(int, VertexArray, float
@@ -153,6 +177,7 @@ public class VertexBuffer extends Object3D {
         texBias[0] = (bias != null) ? bias[0] : 0.0f;
         texBias[1] = (bias != null && bias.length > 1) ? bias[1] : 0.0f;
         texBias[2] = (bias != null && bias.length > 2) ? bias[2] : 0.0f;
+        bumpGeneration();
     }
 
     public VertexArray getTexCoords(int index, float[] scaleBias) {

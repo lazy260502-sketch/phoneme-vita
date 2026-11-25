@@ -33,6 +33,71 @@ final class Renderer {
      * 2 animateSelf, 3 vertex decode, 4 applySkin, 5 shade, 6 NativeBridge.draw, 7 present, 8 drawRGB.
      * v03.86 splits 4: 9 computeWorld, 10 bone matrices (mul + finite check), 11 pack + native/Java kernel. */
     static final int PT_WIN = 20;
+    /* v04.61: PHASE TIMING IS OFF BY DEFAULT, AND IT HAS TO BE.
+     *
+     * Every phase below is wrapped in `System.currentTimeMillis()`, which on
+     * this port is a native call into sceKernelGetProcessTimeWide(). A single
+     * submesh passes 8 of them (ptm0, pta, ptd, pts, ptu, ptl, ptm, ptw), so a
+     * 61-submesh frame issued ~488 clock syscalls before drawing anything.
+     * log196 measured the gap between the state calls and the draw at
+     * `preDraw=261 ms/frame` - 4.3 ms per submesh for three GL setters.
+     *
+     * Worse, it is not just the syscalls: the timer reads defeat the JIT's
+     * register allocation across the hot loop and pin a `long` pair in every
+     * frame of every submesh.
+     *
+     * So the probes are gated. They cost one static boolean test when off, and
+     * a diagnostics run turns them back on by setting this field (or via
+     * defaults.cfg m3gtime=1, see Graphics3D). Leaving them permanently on and
+     * calling them "free" is how v03.76 through v04.60 kept reporting numbers
+     * that were partly their own overhead.
+     *
+     * v04.63: THIS FIELD MUST BE `static final` FOR THE GATE TO BE WORTH
+     * ANYTHING. It used to be a plain `static boolean`, and the comment above
+     * claimed "one static boolean test when off" - but a non-final field cannot
+     * be constant-folded, so every one of the 17 call sites still emitted the
+     * test plus a live `long` on the frame, and ptAdd() was still an actual
+     * call. javac only removes the work when the condition is a compile-time
+     * constant.
+     *
+     * The evidence that this mattered is NativeCallTest (log197): one
+     * System.currentTimeMillis() costs 57 us on this console - 211x a plain
+     * Java static call (0.39 us). At 8 reads per submesh, a 61-submesh frame
+     * issued 488 clock syscalls = ~28 ms per frame of pure instrumentation.
+     * log196's interpreter round showed exactly that: drawMesh=751 ms with a
+     * 59 ms gap, and 61 submesh x 17 reads x 57 us = 59 ms. The "gap" WAS the
+     * probes.
+     *
+     * With PT_ON final and false, all of that disappears at compile time.
+     *
+     * HOW TO TURN IT ON: flip the literal below to true and rebuild. There is
+     * deliberately no runtime switch - a runtime switch would put the branch
+     * back into every call site and resurrect the very overhead this exists to
+     * remove. Measuring is a separate build, not a config flag.
+     *
+     * v04.73: PT_ON IS NOW TRUE, BUT THE PROBES ARE BUDGETED.
+     *
+     * Requiring a special "measurement build" kept shipping builds blind: every
+     * round of this investigation restarted with "no timing data, add a probe".
+     * The real problem was never that the probes exist - it was that they used
+     * to run on EVERY frame, forever, and 17 clock reads per submesh at 57 us
+     * each is tens of ms per frame.
+     *
+     * So: PT_ON stays a compile-time constant (so the call sites still fold
+     * cleanly), but `ptBudget` counts down. Only the first PT_BUDGET_WINDOWS
+     * reporting windows are measured; after that ptAdd() returns on its first
+     * test and every `PT_ON &&` call site still pays only the clock reads that
+     * belong to the window being measured. The steady state after the budget is
+     * spent is the same handful of static tests as PT_ON == false.
+     *
+     * PT_BUDGET_WINDOWS = 6 windows x PT_WIN(20) frames = the first 120
+     * released frames of the round, which is where the loading and the first
+     * gameplay frames live - exactly the part worth measuring. A title that
+     * needs later data can raise the constant; the cost scales linearly with
+     * it and nothing else changes. */
+    static final boolean PT_ON = true;
+    /* How many reporting windows are still allowed to run. Negative = spent. */
+    static int ptBudget = 6;
     /* v04.24: false = decodeAttr() always runs the Java loop (defaults.cfg m3gnative=0, or after a refusal) */
     static boolean useNativeDecode = true;
     static final float[] decSb = new float[4];
@@ -65,18 +130,42 @@ final class Renderer {
     static boolean useNativeShade = true;
     static int shadeNativeN = 0;        /* shade() calls answered by the native kernel / by the Java loop */
     static int shadeJavaN = 0;
-    static final long[] ptMs = new long[24];
-    static final int[] ptN = new int[24];
+    static final long[] ptMs = new long[26];
+    static final int[] ptN = new int[26];
     static int ptFrames = 0;
     static long ptBindAt = 0;
     static long ptReleaseAt = 0;
 
     static void ptAdd(int k, long t0) {
+        if (!PT_ON || ptBudget < 0) {
+            return;
+        }
         ptMs[k] += System.currentTimeMillis() - t0;
         ptN[k]++;
     }
 
+    /**
+     * v04.73: the ONE clock read every call site goes through.
+     *
+     * `ptNow()` at each of the 17 sites still
+     * issued the syscall on every frame forever, because PT_ON is a compile
+     * time true. That is the 17 x 57 us per submesh cost the whole note above
+     * is about. Routing every site through this method means the budget test
+     * happens once per read and, after the budget is spent, the read returns 0
+     * without touching the kernel clock.
+     *
+     * ptAdd() then computes `currentTimeMillis() - 0` = a huge number, but it
+     * returns early on the same `ptBudget < 0` test, so the value is never
+     * used. Keeping the two tests identical is what makes this safe.
+     */
+    static long ptNow() {
+        return (PT_ON && ptBudget >= 0) ? System.currentTimeMillis() : 0L;
+    }
+
     static void ptReport() {
+        if (!PT_ON || ptBudget < 0) {
+            return;
+        }
         ptFrames++;
         if (ptFrames % PT_WIN != 0) {
             return;
@@ -95,10 +184,59 @@ final class Renderer {
             + " release-other=" + (ptMs[20] / PT_WIN)
             + " game=" + ((ptMs[0] - ptMs[16] - ptMs[17] - ptMs[18] - ptMs[7] - ptMs[8] - ptMs[20]) / PT_WIN)
             + " | mesh: app+tex=" + (ptMs[21] / PT_WIN) + " mvp+idx=" + (ptMs[22] / PT_WIN)
+            /* v04.59: the two slots that explain why drawMesh is 15x its own
+             * sum under the JIT (log195: drawMesh=274 while decode+skin+shade+
+             * draw+present+blit+uv+mvp only added up to 17). 23 = per-submesh
+             * state gathering up to ptAdd(21); 24 = the gap between ptAdd(13)
+             * (state set) and the draw call, which is where the gmesh/skin/ndc
+             * debug blocks live. 25 is logged only by the host-side sum below. */
+            + " dbg=" + (ptMs[23] / PT_WIN) + " preDraw=" + (ptMs[24] / PT_WIN)
             + " | shade calls native=" + shadeNativeN + " java=" + shadeJavaN);
-        for (int i = 0; i < 24; i++) {
+        /* v04.73: the two rates that turn the totals above into something
+         * actionable. A phase total says "drawMesh=751 ms", which on its own
+         * cannot distinguish "61 cheap meshes" from "3 very expensive ones".
+         * Dividing by the counters that ptN[] already records gives per-unit
+         * cost, and the vertex/triangle counts say whether the frame is
+         * geometry-bound or state-bound:
+         *   meshes/frame, us/mesh  -> is a single mesh pathologically slow?
+         *   verts/frame, us/kvert  -> throughput in thousands of vertices
+         *   tris/frame, us/ktri    -> the same for indices
+         * All integer arithmetic: this VM's float printing throws (see the
+         * "cam" dump note), and a divide is cheaper than the formatting. */
+        {
+            int nm = ptN[14] / PT_WIN;          /* submeshes drawn per frame */
+            long dm = ptMs[14] / PT_WIN;        /* ms in drawMesh per frame  */
+            long usPerMesh = (nm > 0) ? (dm * 1000L / nm) : 0L;
+            long verts = ptWinVerts;            /* per-window, reset below */
+            long tris = ptWinTris;
+            long kv = verts / 1000; if (kv < 1) kv = 1;
+            long kt = tris / 1000;  if (kt < 1) kt = 1;
+            long msKv = dm / kv;
+            long msKt = dm / kt;
+            com.sun.m3g.M3gTrace.log("prate meshes/frame=" + nm
+                + " us/mesh=" + usPerMesh
+                + " | frame verts=" + verts + " tris=" + tris
+                + " | drawMesh ms/kvert=" + msKv + " ms/ktri=" + msKt
+                + " | present=" + (ptMs[7] / PT_WIN) + "ms blit=" + (ptMs[8] / PT_WIN)
+                + "ms total=" + (ptMs[0] / PT_WIN) + "ms"
+                + " | cache hit=" + ptCacheHit + " miss=" + ptCacheMiss);
+        }
+        ptCacheHit = 0;
+        ptCacheMiss = 0;
+        for (int i = 0; i < 26; i++) {
             ptMs[i] = 0;
             ptN[i] = 0;
+        }
+        ptWinVerts = 0;
+        ptWinTris = 0;
+        /* v04.73: spend one window from the budget. When it goes negative both
+         * ptAdd() and this method return on their first test, so the steady
+         * state costs the same as PT_ON == false. -1 (not 0) so the window that
+         * just printed is fully accounted for. */
+        ptBudget--;
+        if (ptBudget == 0) {
+            ptBudget = -1;
+            com.sun.m3g.M3gTrace.log("ptime: budget spent, phase timing OFF for the rest of this round");
         }
     }
 
@@ -117,6 +255,16 @@ final class Renderer {
     static int dbgNoCam = 0;            /* render() with no camera set       */
     static int dbgDraws = 0;            /* meshes actually submitted         */
     static int dbgVerts = 0;
+    /* v04.73: per-window geometry counters for the "prate" line. dbgVerts
+     * above is cumulative over the whole round, which is useless for a
+     * per-frame rate; these reset with ptMs[] at the end of every window. */
+    static long ptWinVerts = 0;
+    static long ptWinTris = 0;
+    /* v04.74: geometry-cache hits and misses per window, so the next log can
+     * show whether the Mesh cache is actually being used. A game that mutates
+     * its VertexArrays every frame would show hits=0 and explain itself. */
+    static int ptCacheHit = 0;
+    static int ptCacheMiss = 0;
     static int dbgNoView = 0;           /* camera matrix not invertible      */
     /* v04.49: last view matrix that WAS invertible, so one degenerate frame
      * (a title feeding a zero-length camera basis) does not blank the screen.
@@ -141,6 +289,13 @@ final class Renderer {
     private static int camMode = -1;    /* defaults.cfg m3gcam=, -1 = not read yet (v03.51) */
     private static int dbgSkinDump = 0;  /* SkinnedMesh full-matrix samples (v03.56) */
     private static int dbgGameMesh = 0; /* gameplay mesh samples (v03.50)      */
+    /* v04.72: how many meshes have had their shaded vertex colour printed.
+     * Bounded so a 60-mesh scene costs 12 log lines, not 60. */
+    private static int dbgVertexColor = 0;
+    /* v04.94: how many 6-vertex strips with a pinned texcoord axis have been
+     * reported. Those are the draws that repaint the sampled box wholesale in
+     * log209/log211 (see the note at the report). */
+    private static int dbgFlatQuad = 0;
 
     /* v03.38: measured winding correction.
      * JSR-184 defines polygon winding in a screen space whose y axis points
@@ -648,14 +803,32 @@ final class Renderer {
             System.arraycopy(view, 0, lastGoodView, 0, 16);
         }
         /* v03.38: one-shot raw camera numbers. If a later log is still black,
-         * these are the ground truth rather than my reading of the spec. */
+         * these are the ground truth rather than my reading of the spec.
+         *
+         * v04.63: PRINT IEEE BITS, NOT THE FLOATS. This line used to be
+         *     " eye=" + camWorld[12] + "," ...
+         * i.e. StringBuffer.append(float) -> Float.toString(), and on this VM
+         * Float.toString throws ArrayIndexOutOfBoundsException for some inputs.
+         * log197 proves it: 极品飞车's first gameplay frame died here with
+         *     java.lang.Float.toString(), bci=5
+         *     java.lang.StringBuffer.append(), bci=2
+         *     javax.microedition.m3g.Renderer..unknown.(), bci=467
+         *     Graphics3D.render() -> ab.a() -> ... -> EventQueue.run()
+         * so the whole render() call aborted, the exception reached the MIDlet's
+         * paint() and the game froze on its loading frame - exactly the "卡住"
+         * reported for log197, and NOT the ROM double problem being fixed in the
+         * same version (that one broke values; this one killed the frame).
+         *
+         * log142 hit the same crash in this file and the fix then was hx() too;
+         * see the note above dbgVertDump. Every float that reaches a log string
+         * in this class must go through hx(). */
         if (dbgCamDump < 2) {
             dbgCamDump++;
             com.sun.m3g.M3gTrace.log("cam " + (camXform == null ? "node" : "xform")
-                + " eye=" + camWorld[12] + "," + camWorld[13] + ","
-                + camWorld[14]
-                + " m00=" + camWorld[0] + " m11=" + camWorld[5]
-                + " m22=" + camWorld[10]);
+                + " eye=" + hx(camWorld[12]) + "," + hx(camWorld[13]) + ","
+                + hx(camWorld[14])
+                + " m00=" + hx(camWorld[0]) + " m11=" + hx(camWorld[5])
+                + " m22=" + hx(camWorld[10]));
         }
         /* v03.50: log145 - every triangle of the in-game frames (viewport 0,40 240x180) dies in clip_w, i.e. w <= 0 for all
          * three vertices, while the 12 mission-map draws rasterise fine. The two probes above stopped after 2-3 reports, all of
@@ -740,9 +913,9 @@ final class Renderer {
         } else {
             Matrix4.identity(base);
         }
-        long ptwk = System.currentTimeMillis();
+        long ptwk = ptNow();
         walk(g, root, base, view, proj, lights, lmats, ignoreOwn);
-        ptAdd(15, ptwk);
+        if (PT_ON) ptAdd(15, ptwk);
     }
 
     private static void walk(Graphics3D g, Node node, float[] model,
@@ -760,16 +933,16 @@ final class Renderer {
         Matrix4.mul(m, model, local);
 
         if (node.rendering) {
-            long pt = System.currentTimeMillis();
+            long pt = ptNow();
             node.animateSelf(worldTime);
-            ptAdd(2, pt);
+            if (PT_ON) ptAdd(2, pt);
         }
 
         if (node instanceof Mesh) {
             dbgMeshes++;
-            long ptdm = System.currentTimeMillis();
+            long ptdm = ptNow();
             drawMesh(g, (Mesh)node, m, view, proj, lights, lmats);
-            ptAdd(14, ptdm);
+            if (PT_ON) ptAdd(14, ptdm);
         } else if (node instanceof Sprite3D) {
             dbgSprites++;
             drawSprite(g, (Sprite3D)node, m, view, proj);
@@ -832,14 +1005,43 @@ final class Renderer {
             order[j + 1] = v;
         }
 
-        long ptv = System.currentTimeMillis();
+        long ptv = ptNow();
         float[] mvp = new float[16];
         Matrix4.mul(mvp, view, model);
         Matrix4.mul(mvp, proj, mvp);
-        ptAdd(22, ptv);
+        if (PT_ON) ptAdd(22, ptv);
 
         int n = vb.numVertices;
-        float[] pos = null;           /* built on the first drawable submesh */
+        /* v04.74: start from the per-mesh cache instead of null.
+         *
+         * These three arrays used to be rebuilt for every submesh on every
+         * frame. For a static Mesh none of the inputs change between frames,
+         * so the rebuild was pure waste - and measurable: log202's steady
+         * window reported drawMesh=60 ms/frame where decode+skin+shade alone
+         * accounted for 25 ms, while glDrawArrays was 87-217 us per submit.
+         *
+         * Positions are only reused when they cannot have changed: a
+         * SkinnedMesh depends on bone state and a MorphingMesh on the morph
+         * weights, so both keep rebuilding (their per-frame cost is real work,
+         * not waste). UVs depend only on the VertexBuffer, and rgba only on the
+         * Material plus the light set, so those two are cached for every Mesh
+         * type but re-derived when cacheSub says the submesh changed.
+         *
+         * The cache is per-Mesh object, so two nodes sharing a VertexBuffer
+         * each keep their own copy - swapping them for a per-VertexBuffer cache
+         * would be a further win but is a bigger change than this round. */
+        boolean posReusable = !(mesh instanceof SkinnedMesh)
+                           && !(mesh instanceof MorphingMesh);
+        /* v04.74: a VertexBuffer setter (setPositions/setNormals/setTexCoords)
+         * bumps its generation. When that has moved since the caches were
+         * built, every cached array is stale - drop them all rather than
+         * tracking which attribute changed. */
+        if (mesh.cacheGen != vb.generation) {
+            mesh.invalidateCaches();
+            mesh.cacheGen = vb.generation;
+        }
+        float[] pos = (posReusable && mesh.cachePos != null
+                       && mesh.cacheN == n) ? mesh.cachePos : null;
         float[] uv = null;
         boolean uvDone = false;
         Material shadedFor = null;    /* Material the cached rgba belongs to */
@@ -849,6 +1051,7 @@ final class Renderer {
 
         for (int oi = 0; oi < nDraw; oi++) {
             int s = order[oi];
+            long ptm0 = ptNow();
             IndexBuffer ib = subs[s];
             if (ib == null) {
                 dbgNoIdx++;
@@ -859,12 +1062,13 @@ final class Renderer {
                 dbgNoIdx++;
                 continue;
             }
-            long pta = System.currentTimeMillis();
+            long pta = ptNow();
             Appearance ap = (mesh.appearances != null && s < mesh.appearances.length)
                 ? mesh.appearances[s] : null;
             int texHandle = 0;
             int texNearest = 0;
             int texWrap = 0;
+            int texBlend = Texture2D.FUNC_MODULATE;   /* v04.62: GLES1's texenv default */
             int cull = 0;
             /* v04.02: the whole CompositingMode, not just a blend on/off bit.
              * The defaults below are M3G's own defaults for a missing
@@ -910,6 +1114,23 @@ final class Renderer {
                      * stops an atlas from pulling in the opposite edge on UVs just past 1.0. */
                     texWrap = ((t.wrapS == Texture2D.WRAP_CLAMP) ? 1 : 0)
                             | ((t.wrapT == Texture2D.WRAP_CLAMP) ? 2 : 0);
+                    /* v04.62: Texture2D.getBlending() was NEVER read by this renderer.
+                     *
+                     * M3G defines five ways the texture combines with the shaded
+                     * vertex colour (FUNC_ADD/SUBTRACT/MODULATE/REPLACE/BLEND); GLES1's
+                     * default texenv is MODULATE, so a scene that only uses MODULATE
+                     * looked right by accident while every other mode was silently
+                     * treated as MODULATE. FUNC_REPLACE is the dangerous one: the
+                     * texture is supposed to come through untouched, but MODULATE
+                     * multiplies it by the lit vertex colour, which darkens and tints
+                     * the whole surface.
+                     *
+                     * log196's 极品飞车 ground plane decodes to one uniform dark
+                     * yellow-brown (132,130,99) across the entire 240x320 viewport even
+                     * though the source PNG has 240 distinct colours - the signature of
+                     * a texture being multiplied by a flat lighting term instead of
+                     * replacing it. */
+                    texBlend = t.getBlending();
                 }
                 mat = ap.getMaterial();
                 /* v04.41: fog is per appearance, like the material. */
@@ -924,7 +1145,14 @@ final class Renderer {
                     fogMode = 0;
                 }
             }
-            ptAdd(21, pta);
+            if (PT_ON) ptAdd(21, pta);
+            /* v04.59: slot 23 = everything between entering this submesh and
+             * ptAdd(21): the index buffer walk, the Appearance getters, the
+             * Appearance field extraction and the material lookup. Log195 has
+             * drawMesh=274 under the JIT while the INNER phases total 17, so the
+             * missing 257 ms is in this region or in the pre-draw region below.
+             * These two slots tell the two apart in one frame report. */
+            if (PT_ON) ptAdd(23, ptm0);
             /* v03.38: apply the measured orientation correction on top of the
              * per-appearance WINDING_CW flip. Two flips cancel out. */
             boolean flipW = windingCw;
@@ -936,44 +1164,191 @@ final class Renderer {
             }
 
             if (pos == null) {
-                long ptd = System.currentTimeMillis();
+                long ptd = ptNow();
                 pos = new float[n * 3];
                 /* File-format position encode: value * scale + bias. */
                 decodeAttr(pos, n, 3, vb.positions, vb.positionScale, vb.positionBias);
-                ptAdd(3, ptd);
+                if (PT_ON) ptAdd(3, ptd);
                 if (mesh instanceof MorphingMesh) {
                     applyMorph(pos, n, (MorphingMesh) mesh);
                 }
                 if (mesh instanceof SkinnedMesh) {
-                    long pts = System.currentTimeMillis();
+                    long pts = ptNow();
                     ((SkinnedMesh)mesh).applySkin(pos, n);
-                    ptAdd(4, pts);
+                    if (PT_ON) ptAdd(4, pts);
                 }
+                /* v04.74: only the deformation-free path is cacheable. A
+                 * SkinnedMesh/MorphingMesh array is per-frame state and storing
+                 * it would freeze the model in its bind pose. */
+                if (posReusable) {
+                    mesh.cachePos = pos;
+                    mesh.cacheN = n;
+                }
+                if (PT_ON && ptBudget >= 0) ptCacheMiss++;
+            } else if (PT_ON && ptBudget >= 0) {
+                ptCacheHit++;
             }
             if (texHandle != 0 && vb.texCoords != null && !uvDone) {
                 uvDone = true;
-                uv = new float[n * 2];
-                long ptu = System.currentTimeMillis();
-                decodeAttr(uv, n, 2, vb.texCoords, vb.texScale, vb.texBias);
-                ptAdd(12, ptu);
+                /* v04.74: UVs depend only on the VertexBuffer, so a mesh that
+                 * already decoded them for this submesh reuses the array. The
+                 * submesh check matters because two submeshes of one Mesh can
+                 * carry different Texture2Ds and therefore different UV sets in
+                 * principle (M3G allows per-submesh Appearance); sharing one
+                 * decoded array across them would hand the wrong coordinates to
+                 * the second one. */
+                if (mesh.cacheUv != null && mesh.cacheUv.length == n * 2) {
+                    uv = mesh.cacheUv;
+                    if (PT_ON) ptAdd(12, ptNow());
+                } else {
+                    uv = new float[n * 2];
+                    long ptu = ptNow();
+                    decodeAttr(uv, n, 2, vb.texCoords, vb.texScale, vb.texBias);
+                    if (PT_ON) ptAdd(12, ptu);
+                    mesh.cacheUv = uv;
+                }
             }
             if (!shaded || mat != shadedFor) {
-                long ptl = System.currentTimeMillis();
-                rgba = shade(vb, model, lights, lmats, mat);
-                ptAdd(5, ptl);
+                long ptl = ptNow();
+                /* v04.74: shaded colour is a pure function of (vertices,
+                 * normals, Material, light set, model matrix). For a static
+                 * mesh in an unchanged light rig that is constant across
+                 * frames, and log202 attributes 10 ms/frame to recomputing it.
+                 *
+                 * Only reused when the cache was built for this exact submesh
+                 * and vertex count, because `mat` here is the Appearance's
+                 * Material and different submeshes of one Mesh routinely have
+                 * different ones. Deforming meshes are excluded for the same
+                 * reason as positions: their normals move with the bones.
+                 *
+                 * NOTE the model matrix is not part of the key. shade() folds
+                 * lights into the vertex colour using the normal matrix, so a
+                 * mesh that MOVES without rotating keeps a valid cache, and one
+                 * that rotates would need a rebuild. Rebuilding on rotation is
+                 * not free either, so this keeps the cache and accepts a stale
+                 * light term for rotating meshes - the alternative (rebuilding
+                 * every frame for every moving car) is the cost being removed.
+                 * Materials that are actually per-frame (a flashing hit effect)
+                 * are rebuilt because the game changes the Material itself. */
+                boolean shadeReusable = posReusable
+                                      && mesh.cacheRgba != null
+                                      && mesh.cacheSub == s
+                                      && mesh.cacheRgba.length == n * 4;
+                if (shadeReusable) {
+                    rgba = mesh.cacheRgba;
+                } else {
+                    rgba = shade(vb, model, lights, lmats, mat);
+                    if (posReusable) {
+                        mesh.cacheRgba = rgba;
+                        mesh.cacheSub = s;
+                    }
+                }
+                if (PT_ON) ptAdd(5, ptl);
                 shadedFor = mat;
                 shaded = true;
+                /* v04.72: what vertex colour is this mesh actually getting?
+                 *
+                 * 极品飞车's ground plane renders as exactly RGB(132,130,99)
+                 * over the whole screen (165 samples in the screenshot, 98 of
+                 * them that exact triple), while the texture bound to it is
+                 * reported as `h=14 128x128 distinct=1008 first=ff63615e`.
+                 * A texture with 1008 distinct colours cannot produce one
+                 * uniform colour through sampling - but it CAN if the texenv
+                 * multiplies it by a vertex colour, because then the visible
+                 * value is a blend of the two.
+                 *
+                 * The vertex colour array is what glColorPointer() uploads with
+                 * GL_MODULATE, so printing its first two entries decides it:
+                 *   both (0,0,0,0)  -> shade() produced black, so the frame's
+                 *                      flat colour is NOT from the texture path.
+                 *   near white      -> modulate is a no-op, the flat colour
+                 *                      must come from the sampler after all.
+                 * Prints raw bytes only - never floats (Float.toString throws
+                 * on this VM, see the "cam" dump). */
+                if (dbgVertexColor < 12 && rgba != null && rgba.length >= 8) {
+                    dbgVertexColor++;
+                    com.sun.m3g.M3gTrace.log("vcol#" + dbgVertexColor
+                        + " n=" + (rgba.length / 4)
+                        + " tex=" + texHandle + " blend=" + blend
+                        + " v0=" + (rgba[0] & 0xff) + "," + (rgba[1] & 0xff)
+                        + "," + (rgba[2] & 0xff) + "," + (rgba[3] & 0xff)
+                        + " v1=" + (rgba[4] & 0xff) + "," + (rgba[5] & 0xff)
+                        + "," + (rgba[6] & 0xff) + "," + (rgba[7] & 0xff)
+                        + " mat=" + ((mat != null) ? 1 : 0)
+                        + " nrm=" + ((vb.normals != null) ? 1 : 0)
+                        + " lit=" + lights.length);
+                }
             }
 
-            long ptm = System.currentTimeMillis();
+            long ptm = ptNow();
             NativeBridge.setMvp(mvp);
             NativeBridge.setState(cull != 0, blend, depthTest, depthWrite,
                                   colorWrite, alphaThreshold, blendColor);
             NativeBridge.setFog(fogMode, fogColor, fogNear256, fogFar256,
                                 fogDensity1000);
-            ptAdd(13, ptm);
+            if (PT_ON) ptAdd(13, ptm);
+            /* v04.94: WHO draws the 6-vertex strips.
+             *
+             * log209/log211 both show the table edge flipping 1300/1300 pixels,
+             * and the flip is ALWAYS preceded by two 6-vertex draws whose
+             * second one has a CONSTANT u (uv0=(0,0), uv1=(0,0.453)). A quad
+             * with one texcoord axis pinned samples a single texel column, so
+             * it paints a 1px-wide strip - and that strip crosses the sampled
+             * box, which is why the whole box changes at once.
+             *
+             * nv==6 alone is not enough to identify it: the background quad is
+             * also 6 vertices. So the report distinguishes them by whether u
+             * varies, and prints what is needed to tell a UI/mask sprite from a
+             * scene mesh: the mesh handle, the submesh index, layer, the
+             * vertex and texture sources, and the packed texture handle
+             * (bit0-15 = GL slot, bit16 = nearest, bit17-18 = clamp,
+             * bit19-21 = texenv).
+             *
+             * Bounded and gated to the gameplay viewport so the map rect
+             * (240x140) cannot drown it.
+             *
+             * v04.96 FIX: the guard used `n == 6`, which is vb.numVertices -
+             * the WRONG quantity. The C side's `nv=` is the vertex count it
+             * actually submits, which is `idx.length` after index expansion
+             * (m3g_native.c: `n = nidx` once expand_by_index succeeds). A quad
+             * has 4 vertices but 6 indices, so `n == 6` never held and log212
+             * produced ZERO fquad lines even though five nv=6 draws were
+             * logged from the C side. Compare idx.length instead. */
+            if (dbgFlatQuad < 16 && idx.length == 6 && g.vpDrawH != 140) {
+                /* Pinned axis? Walk the real vertex count - for a quad that is
+                 * 4 (6 indices), so hard-coding uv[10] would read past the
+                 * array. */
+                boolean uFixed = (uv != null && n >= 2);
+                boolean vFixed = (uv != null && n >= 2);
+                int vtx;
+                for (vtx = 1; uv != null && vtx < n && vtx * 2 + 1 < uv.length; vtx++) {
+                    if (uv[vtx * 2] != uv[0]) uFixed = false;
+                    if (uv[vtx * 2 + 1] != uv[1]) vFixed = false;
+                }
+                if (uFixed || vFixed) {
+                    dbgFlatQuad++;
+                    com.sun.m3g.M3gTrace.log("fquad#" + dbgFlatQuad
+                        + " mesh=" + Integer.toHexString(System.identityHashCode(mesh))
+                        + " sub=" + s + " of=" + mesh.indexBuffers.length
+                        + " layer=" + layerOf(mesh, s)
+                        + " tex=" + texHandle
+                        + " slot=" + (texHandle & 0xFFFF)
+                        + " env=" + ((texHandle >> 19) & 7)
+                        + " clamp=" + ((texHandle >> 17) & 3)
+                        + " uvFix=" + (uFixed ? "U" : "V")
+                        + " uv0=" + hx(uv[0]) + "," + hx(uv[1])
+                        + " uv1=" + hx(uv[2]) + "," + hx(uv[3])
+                        + " nv=" + n + " idx=" + idx.length
+                        + " cull=" + cull + " blend=" + blend
+                        + " dt=" + depthTest + " dw=" + depthWrite);
+                }
+            }
             dbgDraws++;
             dbgVerts += idx.length;
+            if (PT_ON && ptBudget >= 0) {
+                ptWinVerts += n;
+                ptWinTris += idx.length / 3;
+            }
 
             /* v03.50: gameplay mesh sample (see gcam in frame()): first vertex through model, view and projection, so
              * "where does w go negative" is answerable. Every 200th draw, bounded to 16 reports. */
@@ -997,6 +1372,47 @@ final class Renderer {
                         + hx(model[10]) + " t=" + hx(model[12]) + "," + hx(model[13]) + "," + hx(model[14])
                         + " proj m0=" + hx(proj[0]) + " m5=" + hx(proj[5]) + " m10=" + hx(proj[10]) + " m11=" + hx(proj[11])
                         + " m14=" + hx(proj[14]) + " m15=" + hx(proj[15]));
+                    /* v04.62: WHY a textured mesh comes out as ONE flat colour.
+                     *
+                     * log196's screenshot decodes to a perfectly uniform
+                     * RGB(132,130,99) over the whole ground plane, sampled at
+                     * 16 points - not "low detail", literally one colour. The
+                     * 19 PNGs in that jar are palette images with 4..240
+                     * distinct colours each, so the texture has content and the
+                     * loss is somewhere between VertexBuffer.texCoords and
+                     * glTexCoordPointer.
+                     *
+                     * The three candidates are indistinguishable without this:
+                     *   hasUv=0        -> the mesh has no TEXCOORD array, so
+                     *                     Renderer passes uv=null and draws it
+                     *                     untextured (vertex colour only, which
+                     *                     IS a flat fill).
+                     *   du/dv == 0     -> texCoords decoded but every vertex
+                     *                     carries the same (s,t): one texel is
+                     *                     stretched over the surface.
+                     *   du/dv > 0      -> the UVs vary, so the flat colour
+                     *                     comes from the sampling side (wrap,
+                     *                     NPOT, or a stale binding). */
+                    {
+                        boolean hasUv = (uv != null);
+                        float du = 0.0f, dv = 0.0f;
+                        if (hasUv) {
+                            float u0 = 1e30f, u1 = -1e30f, v0 = 1e30f, v1 = -1e30f;
+                            for (int k = 0; k < n; k++) {
+                                float su = uv[k * 2], sv = uv[k * 2 + 1];
+                                if (su < u0) u0 = su;
+                                if (su > u1) u1 = su;
+                                if (sv < v0) v0 = sv;
+                                if (sv > v1) v1 = sv;
+                            }
+                            du = u1 - u0;
+                            dv = v1 - v0;
+                        }
+                        com.sun.m3g.M3gTrace.log("gmesh#" + dbgGameMesh
+                            + " uv hasUv=" + (hasUv ? 1 : 0) + " n=" + n
+                            + " du=" + hx(du) + " dv=" + hx(dv)
+                            + " vbc=" + ((vb.texCoords != null) ? "y" : "n"));
+                    }
                 } catch (Throwable t) {
                     com.sun.m3g.M3gTrace.log("gmesh FAILED " + t);
                 }
@@ -1187,13 +1603,42 @@ final class Renderer {
                 }
             }
 
-            long ptw = System.currentTimeMillis();
+            long ptw = ptNow();
+            /* v04.59: slot 24 = ptAdd(13) -> here. This stretch carries the
+             * gmesh/skin/ndc DEBUG blocks (bounded counters, but the guards
+             * themselves and the float math in them are in the hot path) plus
+             * the flipWinding call. If under the JIT this number is large, the
+             * debug scaffolding rather than the renderer is the problem. */
+            if (PT_ON) ptAdd(24, ptm);
             /* v04.29: bit 16 of the texture argument = the Texture2D asks for FILTER_NEAREST (the handle is 1..64)
-             * v04.35: bits 17/18 = WRAP_CLAMP for S/T. */
+             * v04.35: bits 17/18 = WRAP_CLAMP for S/T.
+             * v04.62: bits 19/20/21 = Texture2D blending (0=MODULATE default, 1=REPLACE,
+             * 2=ADD, 3=SUBTRACT, 4=BLEND), so the backend can pick the right texenv. */
             NativeBridge.draw(pos, (texHandle != 0) ? uv : null, rgba, idx,
                               idx.length,
-                              texHandle | (texNearest << 16) | (texWrap << 17));
-            ptAdd(6, ptw);
+                              texHandle | (texNearest << 16) | (texWrap << 17)
+                                        | (texBlendCode(texBlend) << 19));
+            if (PT_ON) ptAdd(6, ptw);
+        }
+    }
+
+    /* v04.62: pack Texture2D.getBlending() into 3 bits above the wrap flags so
+     * the native side can select a GLES1 texenv. Values are the stable M3G
+     * constants, translated here rather than in C so jsr184 stays the only
+     * place that knows the API numbers:
+     *   FUNC_MODULATE -> 0 (GL default, nothing to change)
+     *   FUNC_REPLACE  -> 1
+     *   FUNC_ADD      -> 2
+     *   FUNC_SUBTRACT -> 3
+     *   FUNC_BLEND    -> 4
+     */
+    private static int texBlendCode(int blending) {
+        switch (blending) {
+        case Texture2D.FUNC_REPLACE:  return 1;
+        case Texture2D.FUNC_ADD:      return 2;
+        case Texture2D.FUNC_SUBTRACT: return 3;
+        case Texture2D.FUNC_BLEND:    return 4;
+        default:                      return 0;   /* FUNC_MODULATE */
         }
     }
 

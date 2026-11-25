@@ -30,6 +30,9 @@ public class Image2D extends Object3D {
 
     private int textureHandle = 0;
     boolean textureDirty = true;
+    /* v04.64: how many texture uploads have been sampled by the "tex#"
+     * diagnostic. Bounded so a texture-heavy title cannot flood the log. */
+    private static int dbgTexCount = 0;
 
     Image2D() {
     }
@@ -192,6 +195,44 @@ public class Image2D extends Object3D {
             }
             textureHandle = NativeBridge.textureCreate(pixels, width, height);
             textureDirty = false;
+            /* v04.64: is the texture we hand the GPU actually a picture?
+             *
+             * 极品飞车's ground plane renders as one flat RGB(132,130,99) over
+             * the whole screen even though its UVs vary (gmesh probe:
+             * hasUv=1 du=0.245 dv=0.059) and the mesh reports a texture
+             * handle. That leaves exactly two possibilities and they look
+             * identical from the framebuffer:
+             *   distinct==1  -> the Image2D decoded to a single colour, so the
+             *                   bug is in M3gReader (palette or pixel loop).
+             *   distinct>1   -> the image is fine and the fault is on the
+             *                   sampling side (texenv, wrap, binding).
+             * Sample a 32x32 grid rather than every texel: enough to tell the
+             * two apart, cheap enough to leave in for one run. Bounded to the
+             * first 24 textures so a texture-heavy title cannot flood the log.
+             *
+             * NOTE: no float concatenation anywhere below - Float.toString
+             * throws on this VM (see Renderer's "cam" dump, log197). */
+            if (dbgTexCount < 24) {
+                dbgTexCount++;
+                int distinct = 0;
+                int first = pixels.length > 0 ? pixels[0] : 0;
+                int sx = (width + 31) / 32;
+                int sy = (height + 31) / 32;
+                if (sx < 1) sx = 1;
+                if (sy < 1) sy = 1;
+                for (int y = 0; y < height; y += sy) {
+                    for (int x = 0; x < width; x += sx) {
+                        int p = pixels[y * width + x];
+                        if (p != first) {
+                            distinct++;
+                        }
+                    }
+                }
+                com.sun.m3g.M3gTrace.log("tex#" + dbgTexCount
+                    + " h=" + textureHandle + " " + width + "x" + height
+                    + " fmt=" + format + " distinct=" + distinct
+                    + " first=" + Integer.toHexString(first));
+            }
         }
         return textureHandle;
     }

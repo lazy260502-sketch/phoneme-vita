@@ -250,8 +250,8 @@ public class Graphics3D extends Object3D {
          * every 120 releases, "gameplay never bound a target" and "gameplay
          * rendered <120 frames" looked identical. Counting binds makes the
          * difference visible without flooding the log. */
-        Renderer.ptBindAt = System.currentTimeMillis();
-        if (Renderer.ptReleaseAt != 0) {
+        Renderer.ptBindAt = Renderer.ptNow();
+        if (Renderer.ptReleaseAt != 0 && Renderer.PT_ON && Renderer.ptBudget >= 0) {
             Renderer.ptMs[1] += Renderer.ptBindAt - Renderer.ptReleaseAt;
         }
         bindCount++;
@@ -269,12 +269,12 @@ public class Graphics3D extends Object3D {
         /* Advance the animation clock by the time this frame took, measured
          * rather than assumed so a slow device plays animation slower
          * instead of skipping keyframes. */
-        long ptr0 = System.currentTimeMillis();
+        long ptr0 = Renderer.ptNow();
         long ptSplit = 0;
         Renderer.advanceWorldTime();
-        long ptp = System.currentTimeMillis();
+        long ptp = Renderer.ptNow();
         NativeBridge.present(frame, vpW, vpH);
-        ptSplit += System.currentTimeMillis() - ptp;
+        ptSplit += Renderer.ptNow() - ptp;
         Renderer.ptAdd(7, ptp);
         /* v03.22: bounded render statistics (every 30 frames). A blank frame
          * with no exception was undiagnosable from the device log; this says
@@ -283,11 +283,11 @@ public class Graphics3D extends Object3D {
         Renderer.reportFrameStats(this);
         if (target != null) {
             /* Only the viewport rectangle was drawn; blit just that. */
-            long ptb = System.currentTimeMillis();
+            long ptb = Renderer.ptNow();
             target.drawRGB(frame, vpOffsetY * vpW + vpOffsetX, vpW,
                            vpX + vpOffsetX, vpY + vpOffsetY,
                            vpDrawW, vpDrawH, true);
-            ptSplit += System.currentTimeMillis() - ptb;
+            ptSplit += Renderer.ptNow() - ptb;
             Renderer.ptAdd(8, ptb);
         } else if (imageTarget != null) {
             byte[] px = new byte[vpW * vpH * 4];
@@ -301,9 +301,11 @@ public class Graphics3D extends Object3D {
             }
             imageTarget.set(0, 0, vpW, vpH, px);
         }
-        Renderer.ptReleaseAt = System.currentTimeMillis();
-        Renderer.ptMs[20] += (Renderer.ptReleaseAt - ptr0) - ptSplit;   /* releaseTarget minus present and blit */
-        Renderer.ptMs[0] += Renderer.ptReleaseAt - Renderer.ptBindAt;
+        Renderer.ptReleaseAt = Renderer.ptNow();
+        if (Renderer.PT_ON && Renderer.ptBudget >= 0) {
+            Renderer.ptMs[20] += (Renderer.ptReleaseAt - ptr0) - ptSplit;   /* releaseTarget minus present and blit */
+            Renderer.ptMs[0] += Renderer.ptReleaseAt - Renderer.ptBindAt;
+        }
         Renderer.ptReport();
         target = null;
         imageTarget = null;

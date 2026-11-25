@@ -104,7 +104,37 @@ public final class JitSelfTest {
         long dt = System.currentTimeMillis() - t0;
         M3gTrace.log("jitfp " + label + ": ok=" + ok + "/" + N + " calls/s=" + (dt > 0 ? (calls * 1000L / dt) : -1)
             + (bad.length() > 0 ? " BAD: " + bad.toString() : ""));
+        /* v04.69 DIAGNOSTIC: the raw 64 bits of the static double fields.
+         *
+         * Every failing probe in log200 had the same shape - the value behaved
+         * exactly as if dIn1/dIn2/dHalf had been read as 0.0 - while the
+         * INSTANCE field probe (case 14, `new JitSelfTest().iField`) passed.
+         * Guessing at the word order has already cost several rounds, so print
+         * the bits instead: a correctly stored 3.0 is 0x4008000000000000.
+         *   - bytes swapped -> 0x0000000000080040, which the VFP flush-to-zero
+         *     mode turns into exactly 0.0, matching every wrong probe value;
+         *   - all zero      -> the fields were never initialised through this
+         *     path at all.
+         * Costs one native call per pass, and only while this diagnostic is
+         * compiled in. */
+        M3gTrace.log("jitfp " + label + " bits:"
+            + " dIn1=" + hex64(Double.doubleToLongBits(dIn1))
+            + " dIn2=" + hex64(Double.doubleToLongBits(dIn2))
+            + " dHalf=" + hex64(Double.doubleToLongBits(dHalf))
+            + " dField=" + hex64(Double.doubleToLongBits(dField))
+            + " iField=" + hex64(Double.doubleToLongBits(new JitSelfTest().iField))
+            + " fIn1=" + Integer.toHexString(Float.floatToIntBits(fIn1)));
         return ok;
+    }
+
+    /* Long.toHexString(long) is not in this CLDC configuration, so build the
+     * 16 hex digits by hand. Integer.toHexString(int) exists and is enough. */
+    private static String hex64(long v) {
+        String hi = Integer.toHexString((int)(v >>> 32));
+        String lo = Integer.toHexString((int)v);
+        while (hi.length() < 8) hi = "0" + hi;
+        while (lo.length() < 8) lo = "0" + lo;
+        return hi + lo;
     }
 
     private static boolean done = false;

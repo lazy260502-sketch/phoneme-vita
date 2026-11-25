@@ -10,6 +10,46 @@ public class Mesh extends Node {
     Appearance[] appearances = new Appearance[1];
     IndexBuffer[] indexBuffers = new IndexBuffer[1];
 
+    /* v04.74: per-mesh geometry cache.
+     *
+     * Renderer.drawMesh() rebuilt pos/uv/rgba from scratch on EVERY call, and
+     * it is called once per submesh per frame. log202's phase split shows what
+     * that costs on a static mesh that has not changed at all:
+     *     frames=40: drawMesh=60 ms  of which
+     *                draw=8 (5 GL submits)  skin=12  shade=10  decode=3
+     *                preDraw=11  app+tex=2  dbg=3
+     * i.e. ~25 ms/frame of pure Java recomputation while the backend's own
+     * timing (gl3d t) measured glDrawArrays at 87-217 us. The GPU is idle; the
+     * interpreter is the bottleneck.
+     *
+     * Nothing in the rebuild depends on the frame for a plain Mesh: positions
+     * come from a VertexBuffer that only changes through setPositions(), UVs
+     * from texCoords, and the shaded colour from the Material plus the light
+     * set. So cache them here, keyed by a generation counter that Node bumps
+     * when a transform changes it and that the setters below bump directly.
+     *
+     * SkinnedMesh and MorphingMesh must NOT use the position cache (their
+     * vertices depend on bone/morph state), and Renderer checks that before
+     * reading these fields - see the v04.74 note at the call site. */
+    float[] cachePos = null;
+    float[] cacheUv = null;
+    byte[]  cacheRgba = null;
+    int     cacheSub = -1;      /* submesh index the UV/colour cache belongs to */
+    int     cacheN = 0;         /* vertex count the caches were built for    */
+    int     cacheGen = -1;      /* VertexBuffer.generation the caches came from */
+
+    /** v04.74: drop every cache. Called when the VertexBuffer generation moved
+     *  (a setter ran) so the next frame re-decodes instead of drawing stale
+     *  geometry. */
+    void invalidateCaches() {
+        cachePos = null;
+        cacheUv = null;
+        cacheRgba = null;
+        cacheSub = -1;
+        cacheN = 0;
+        cacheGen = -1;
+    }
+
     Mesh(boolean placeholder) {
     }
 

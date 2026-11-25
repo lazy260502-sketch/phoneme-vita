@@ -49,9 +49,7 @@ SUBSYSTEM_JSR_75_JAVA_FILES = \
 	$(JSR_75_CLASSES_DIR)/com/sun/midp/jsr075/FileConnectionImpl.java \
 	$(JSR_75_CLASSES_DIR)/com/sun/midp/jsr075/FileStore.java \
 	$(JSR_75_CLASSES_DIR)/com/sun/midp/jsr075/FileSystemRegistryImpl.java \
-	$(JSR_75_CLASSES_DIR)/com/sun/midp/io/j2me/file/Protocol.java
-
-#
+        $(JSR_75_CLASSES_DIR)/com/sun/midp/jsr075/Initializer.java \
 # The native layer is compiled by this makefile (and not by the launcher
 # CMake project) so that it sees exactly the same KNI/PCSL headers as the
 # other MIDP natives.  The object lands in $(OBJ_DIR) and therefore in

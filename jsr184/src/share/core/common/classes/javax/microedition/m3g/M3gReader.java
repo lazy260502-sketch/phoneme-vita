@@ -307,6 +307,17 @@ final class M3gReader {
                 if (log != null) {
                     log.append("xref ok ").append(path).append('\n');
                 }
+                /* v04.76 DIAGNOSTIC: log203 created NINE textures that all
+                 * came out 64x64 with the identical content, while the jar has
+                 * exactly ONE 64x64 PNG (effects.png) and most models ask for
+                 * en_all.png / jil_all.png (128x128). Either every request is
+                 * being answered with the same resource, or the size is lost
+                 * between createImage and Image2D. This line distinguishes the
+                 * two: it prints what was asked for and what came back. */
+                com.sun.m3g.M3gTrace.log("xref size " + path
+                    + " req=" + name
+                    + " got=" + src.getWidth() + "x" + src.getHeight()
+                    + " img2d=" + img.width + "x" + img.height);
             } catch (Throwable t) {
                 if (log != null) {
                     log.append("xref miss ").append(name).append(" (")
