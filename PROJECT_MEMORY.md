@@ -27342,173 +27342,93 @@ for (vtx = 1; uv != null && vtx < n && vtx*2+1 < uv.length; vtx++) {
 - `frame_stats`：3D 帧间隔统计，含本窗口内触发的 `perf.log` 格式化和写盘。
 
 新增汇总行的写盘在计时之后。`frames=120` 的末帧仍计入完整的 `frame_stats`，
-之后仅继续已有诊断。VitaSDK 交叉编译三个改动的对象通过，并在 GL 对象中确认新格式。
-`vita-port/build.sh` 因缺少 `phoneme-cldc/build/vita_arm/dist/lib/libcldc_vm.a`
-停在依赖检查，未生成 v04.97 VPK，也未采集真机耗时。
+之后仅继续已有诊断。恢复 CLDC 库后，`vita-port/build.sh` 重新链接和打包成功，
+产物为 `vita-port/out/vpk/midp_vita_v04.97.vpk`。FP gate 全部通过，最终 ELF
+含新增日志格式，版本化 `.sym` 与最终 ELF 一致，VPK 完整性和 `eboot.bin`
+与本次生成的 SELF 的逐字节比对均通过。真机耗时待采集。
 
-## v04.97 之后：`phoneme-cldc` 目录误删后的恢复记录
+## 2026-11-28 v04.98 探针盲区修正：窄框"稳定"不代表不闪，改为全视口+范围定位+dst 级对比
 
-**背景**：整个 `phoneme-cldc` 目录被误删，其中若干改动尚未提交。目录本身是仓库跟踪的
-（1172 个条目），但未提交的工作和新文件只能从别处找回。
+**产物**：`vita-port/out/vpk/midp_vita_v04.98.vpk`，Build successful，归档与构建产物逐字节一致。
+**未在真机运行。**
 
-### 恢复来源与判定方法
+### 触发这一轮的事实
 
-`git restore -- phoneme-cldc/` 恢复全部已提交内容（1171 文件 + 1 符号链接
-`src/vm/cpu/c/AsmStubs_c.s`）。未提交部分从 **VS Code 本地历史**
-（`~/.vscode-server/data/User/History`）恢复，共覆盖 47 个 `phoneme-cldc` 文件。
+log213（v04.97）296 次采样**全部** `rgba=6c6a5cfa`、`changed=0`、零次 1300 全翻转，
+但用户明确反馈**边缘闪烁仍然存在**。
 
-**判定分界点 = HEAD 提交时间 `2026-11-07 01:30`**（`ed8527e`）。`PROJECT_MEMORY.md`
-在本轮工作开始时记录"工作区 clean、宏值 true/1"，即那一刻磁盘 == HEAD。因此：
+**所以"探针没看到"不等于"问题不存在"。** 我此前把这个当成了"已修复"，是错的。
 
-- 历史快照**晚于**该时间 → 误删前未提交的真实工作，恢复；
-- 历史快照**早于**该时间 → 当时已主动删除的旧调试代码（`v02.42` QUEUE-OP ring、
-  `v03.18` jar handle 计数探针、`v04.5x` 各种中间态），**不恢复**，否则会倒退。
+### 三个盲区（逐个修掉）
 
-**注意：不能用"快照=HEAD 说明当前文件是最新的"来跳过判定。** `CodeGenerator_arm.cpp`
-与 `Oop.hpp` 的历史快照恰好等于 HEAD（`git hash-object` 相同），但两者在
-`branching` 之后又被改过（`v04.79~v04.80` 的 JIT double 字序），
-因此必须逐个比对内容与 HEAD 提交时间，不能只看 hash 相同与否。
+1. **采样框太窄**。默认 `[85,150)x[170,190)`＝1300 px，是从 log207 截图量出来的桌边位置。
+   相机/房间一变，那条边就不在框里了（1300 分之一都覆盖不到）。窄框只能证明
+   "这个矩形稳定"，**无法发现框外的闪烁**，而每轮重新猜坐标正是这个探针要终结的循环。
 
-### 恢复的 14 个文件
+   修法：默认改为**整个主视口** `[0,240)x[40,220)`；`m3gdiffbox=` 仍可覆盖。
 
-修改（11，`git status` 显示 ` M`）：
+2. **只有计数，没有位置**。`changed=18` 说明"变了 18 个"，但不说是哪一条线。
 
-| 文件 | 对应工作 |
-|---|---|
-| `build/vita_arm/vita_arm.cfg` | `MSW_FIRST_FOR_DOUBLE := false`（v04.80）、host stub 规则、`EXE_OBJS` |
-| `src/vm/cpu/arm/CodeGenerator_arm.cpp` | v04.66 JIT FP 适配器调用 + v04.79/80 字序 |
-| `src/vm/cpu/arm/Disassembler_arm.cpp` | v04.67 VFPv3 助记符输出 |
-| `src/vm/os/vita/vita_fp_overlay.S` | v04.80 高低字方向修正 |
-| `src/vm/os/vita/vita_kni_fp_overlay.S` | `vmov r1,r0,d0` 方向修正 |
-| `src/vm/share/ROM/ROM.cpp` | ROM 相关改动 |
-| `src/vm/share/compiler/BytecodeCompileClosure.cpp` | v04.75 JIT 字段诊断 |
-| `src/vm/share/compiler/Compiler.cpp` | v04.87 / v04.95 JIT 热度门槛 |
-| `src/vm/share/handles/ConstantPool.hpp` | v04.77/80 双字序读取 |
-| `src/vm/share/handles/Oop.hpp` | `double_field` VITA 分支 |
-| （`Method.cpp` 快照与 HEAD 相同，实际无需改动） | — |
+   修法：新增第二行，输出变化集合的**边界与热点行**：
 
-新增（3，`??`）：`src/vm/os/vita/loopgen_host_stubs.cpp`、`patch_jit_fp.sh`、
-`vita_fp_jit_adapters.S`。
+   ```
+   gl3d diff#N rows=<min>..<max> cols=<min>..<max> hotrow=<行> n=<该行变化数>
+   ```
 
-### 恢复后必须补的两处（否则构建失败）
+   判读：`hotrow` 上聚集绝大多数变化 → 一条水平边在闪；`rows/cols` 铺满整个框 →
+   整块重绘；两者都没有但 `changed>0` → 零星动画。
 
-1. **`loopgen_host_stubs.c` → `.cpp`**。VS Code 历史里只有 `.c` 版本（11-07
-   11:12），而恢复出的 `vita_arm.cfg` 的两条规则都已写成 `%.cpp`。`jvm.make` 的
-   `VPATH_PATTERNS` 不含 `%.c`，`src/vm/os/vita` 也不在 vpath 里，所以 `.c` 版本
-   在 target 阶段**没有编译规则**，链接报 `No rule to make target
-   'loopgen_host_stubs.o', needed by '../bin/cldc_vm_r'`，对象数停在 28。
-   `PROJECT_MEMORY.md` 的 v04.67 一节已记过这个结论（"改为 `.cpp`"），历史快照停在
-   改名前，所以恢复时按记录改名。
+3. **只比 GPU 回读，比不到 present 之后**。`gl3d diff` 读的是 `g_rb`（`glReadPixels`
+   结果）；行拷贝、Java `drawRGB`、CDRAM 双缓冲、2D 层都在它之后。
 
-2. **`build/share/bin/linux_x86_64/preverify`**（宿主工具，未跟踪、也随目录丢失）。
-   少它时宿主阶段报 `No rule to make target '.../build/share/bin/linux_x86_64/preverify'`。
-   `linux_i386/preverify` 在本机 x86_64 上可直接运行，复制过去即可。
+   修法：新增 `gl3d dst#` 探针，在同一时刻比较**最终交给 Java 的 `dst` 像素**。
+   两条日志对照即可定位层级：
 
-### 顺带重建的构建产物（均在 .gitignore 内，不入库）
+   | readback | dst | 结论 |
+   | --- | --- | --- |
+   | 变 | 变 | 差异来自 GPU 绘制 |
+   | 变 | 不变 | 拷贝丢了（理论上 memcpy 不会） |
+   | **不变** | **变** | **差异由 present 内部引入** |
+   | **不变** | **不变** | **差异在 present 之后**（drawRGB / 双缓冲 / 2D 层） |
 
-`phoneme-cldc/{loopgen,romgen,tools,dist,target}` 全部随目录消失，跑
-`./rebuild_vm.sh tools` 重建；`build/vita_arm/romgen/app` 目录也要手工 `mkdir`
-（链接输出路径）。`dist/lib/libcldc_vm.a` 因为不存在，`pack_lib` 的
-`[ -f $L ] || die` 会直接失败，需先按 `VM_BUILD.md` Step 4 的清单手工 `ar r`
-建一份基线（22 成员），之后 `rebuild_vm.sh` 正常收尾（23 成员）。
+### 教训（写死在这里，别再犯）
 
-### 验证结果
+**取证探针必须覆盖问题的全部可能位置，否则"没输出"会被误读成"没问题"。**
+上一轮我基于"296 次全零"宣称闪烁消失，用户实测仍在——这是本轮最直接的教训。
 
-- `./rebuild_vm.sh` **exit=0**，`== 36 ARM objects OK ==`，`== library packed: 23
-  members ==`。
-- 四个 overlay 文件全部通过 `arm-vita-eabi-gcc -c` 汇编，`patch_jit_fp.sh` 通过
-  `bash -n`，`loopgen_host_stubs.cpp` 通过 `-fsyntax-only`。
-- 库符号检查：`jvm_d2i` / `jvm_f2i` / `jvm_fast_globals` / `jvm_dadd_isoft` /
-  `jvm_dadd_jit` 各恰好 1 份；`_rom_linkcheck_mffd_false` 单一定义，证明恢复的
-  `MSW_FIRST_FOR_DOUBLE := false` 与编译旗标一致。
-- `git diff --check` 无空白错误；三个新文件未被 `.gitignore` 屏蔽。
+判读规矩补一条：**探针结果为 0 时，先自问"它能不能看到问题所在的范围/层级"，
+再下结论。** 不能覆盖就必须先扩探针，不能宣布修好。
 
-### 已知遗留
+### 下次真机
 
-- `target/release` 里 `../../loopgen/app/loopgen` 的链接仍失败（`undefined
-  reference to _current_thread / vita_splash_*`）。这是 `jvm.make` 在
-  `IsLoopGen=true + IsTarget` 组合下用 **ARM 链接器**去链宿主工具的结构问题，
-  **与本次恢复无关**（`rebuild_vm.sh` 对该条本就带 `|| true`，交付物是 `.a`）。
-  未在本轮修，因为它不属于误删范围。
-- 恢复范围受 VS Code 历史覆盖限制（47 个文件）。若还有其他被删的未提交文件从未在
-  编辑器里打开过，则无法从历史找回；目前未发现仓库脚本引用到缺失文件
-  （对 `rebuild_vm.sh`、`vita-port/build.sh`、`CMakeLists.txt`、`tools/*.sh`
-  做过引用检查）。
+装 v04.98，进同一房间盯桌边直到看见闪烁，然后看：
 
-### 追加排查：又找到两个被"陈旧 class"掩盖的缺失
+1. `gl3d diff#` 是否出现非零，`rows/hotrow` 指向哪一行
+2. `gl3d dst#` 与 `gl3d diff#` 在同一次 present 上是否一致
+3. 若两者都恒为 0，则差异在 present 之后，下一步探针要放进 `vita_display.c` 的
+   `blit_scaled` 或 `drawRGB` 路径
 
-上报"还有没有其他被误删的"之后又查出两处，都是**源码缺失但构建仍然绿**，比直接编译
-失败危险得多。记下方法，以后同类问题照这个顺序查。
+## v04.99 帧差日志批量写入与变化帧 draw 摘要
 
-#### 1. `jsr184/.../m3g/Renderer.java`（11-24 版，已恢复）
+### 关键文件修改记录
 
-`Camera.bindProjection`、`Graphics3D`、`Fog` 三处仍在调用 `Renderer`。文件被删后
-源码已经编不过，但 `build/vita_arm/classes/javax/microedition/m3g/Renderer.class`
-（11-24 15:22，49144 B）还在，javac 走 classpath、romizer 走 classes 目录，
-两边都吃旧产物，所以构建一直是绿的。
+`vita_gl3d.c` 保留回读和 dst 的现有扫描范围及记录条件。`defaults.cfg` 的
+`m3gdiffbatch=1`（默认）每 20 个帧差样本合并写入 `crumb.log`，`0` 逐行同步写入。
+样本预算用完或 `runMidlet` 正常返回时写出尾批。进程异常终止可能丢失尚未写出的尾批。
+逐帧时间戳保持不变，跨日志对齐用 `us`，因为批量输出会移动文本行位置。
+发生变化时为前 8 个事件记录前一帧和当前帧的 draw 总数及前 6 个纹理槽/顶点数，
+供筛选候选 draw。只有前一帧也采样时才输出这组对照。
+采样预算用完时释放回读和 dst 的两份快照。`vita_main.c` 在 MIDlet 正常返回后
+调用 `vita_gl3d_diff_finish()`，写出尾批、释放快照并清除上一帧的 draw 摘要。
 
-判定证据：单编源码立刻 `cannot find symbol: variable Renderer`；而历史快照
-103621 B 与那个 `.class` 的时间、体量完全吻合。恢复后比 HEAD 多 481 行，是
-v04.5x~v04.97 的实际工作，不是回退。
+`gl3d diff split` 的 `scan`、`fmt`、`io` 是同一组 20 次硬件 present 的微秒总和。
+`scan` 是扣除格式化和记录写入的探针用时，包含扫描、比较和少量管理工作。
+`io_max_us` 是窗口内单帧写入耗时峰值，预算外或退出时的尾批不进该统计。
+`gl3d present split` 的 `copy` 只计逐行拷贝，`diff` 包含回读及 dst 两个探针。
 
-#### 2. `jsr75/.../jsr075/Initializer.java`（已恢复 + 补进构建清单）
+`vita-port/build.sh` 成功，FP gate 通过，最终 ELF 含新增日志，版本化 `.sym` 与 ELF
+一致，`vita-port/out/vpk/midp_vita_v04.99.vpk` 的 CRC 和 `eboot.bin` 与 SELF 的比对
+通过。真机用同一存档和操作做 `m3gdiffbatch=0/1` 对照，比较平均耗时、峰值和翻转证据。
 
-`JSRInitializer.init()` **无条件**调用 `com.sun.midp.jsr075.Initializer.init()`：
-
-- `.jpp` 里的 `// #ifdef ENABLE_JSR_75` 是预处理指令，本仓库的
-  `preprocess_jpp.py` 的 `DEFINES` 是空的 → 指令行被剥掉、**调用体保留**。
-  `javap -c com.sun.midp.jsr.JSRInitializer` 确认：
-  `invokestatic com/sun/midp/jsr075/Initializer.init:()V`。
-- `jsr75/build/cldc_application/subsystem.gmk` 的
-  `SUBSYSTEM_JSR_75_JAVA_FILES` 漏了这个文件（HEAD 就漏，v02.54 加 jsr75 时漏的）。
-- 一个 **2026-10-14 的陈旧 `Initializer.class`**（217 B）在 `classes/` 里同时满足
-  javac 与 romizer，于是缺口完全不可见。
-
-把陈旧 class 移走后复现真故障：
-
-```
-java.lang.ClassNotFoundException: com/sun/midp/jsr075/Initializer
-Uncaught exception: java.lang.ClassNotFoundException: ...
-```
-
-**而 `build_vita.sh` 仍然 exit=0** —— 也就是说这个雷只在真机 romize 时才炸。
-恢复的是空实现（按设计就该是空的：`FileSystemRegistryImpl` 惰性探测根目录），
-并补进 `SUBSYSTEM_JSR_75_JAVA_FILES`，让干净树也能带上它。
-
-#### 关键教训：`build/vita_arm/classes` 从不清空 = 每次构建都在赌产物比源码新
-
-`build_vita.sh` / `build.sh` 都不删 `classes/`，make 的依赖只比时间戳。源码文件被
-删掉时，对应的 class 反而因为"没人再更新它"而永久存活，**掩盖任何源码级缺失**。
-两个案子都是这么藏住的。
-
-排查套路（按可信度递增）：
-
-1. `git status --short | grep '^ *D'` —— 只覆盖**已跟踪**文件。
-2. 扫 VS Code 本地历史（`~/.vscode-server/data/User/History`），找"历史有、磁盘无"。
-   本轮 15 个候选里 2 个是真缺失，其余是废弃文件或归档分支遗留（见下表）。
-3. **清空 `phoneme-midp/build/vita_arm/{classes/, classes.zip}` 从零重编** —— 决定性。
-   本轮结果：986 class、1092 zip 条目、0 编译错误、0 异常，jsr075 9 个 / m3g 33 个。
-   ⚠ 只删 `classes/` 不够：make 会说 "no need to recompile .java files" 然后
-   exit=0，必须**连 `classes.zip` 一起删**才会真正重编。这是本轮差点误判成"没问题"
-   的地方。
-
-#### 判定为不需恢复的（避免下次重复调研）
-
-| 文件 | 理由 |
-|---|---|
-| `tmp_pm_467.md`、`tmp_pm_466.md`、`tmp_pm_section.md` | 临时草稿 |
-| `vita-port/src/vita_mp3.h` | 无任何引用；`vita_mp3.c` 已改用 `minimp3.h` + `vita_pcm_dec.h` |
-| `vita-port/build_arith_jar.sh`、`midlets/ArithTest.java`、`ab/launch.cfg.arith` | 无引用 |
-| `phoneme-midp/build/vita_arm/build_pcsl_multimedia.sh` | 无引用，且只在归档分支 |
-| `debug/notes/log77_verdict.md`、`log78_verdict.md` | 只在 `archive-v02.54-wip` / `a462fbc` |
-| `debug/tools/note_dump.py`、`tty_dump.py` | 无引用 |
-| `jsr184/build/cldc_application/subsystem.gmk` | 误报；实际用的是 `jsr184/build/subsystem.gmk`（存在） |
-
-#### 交叉检查脚本（可复用）
-
-- `/tmp/find_missing.py`：扫历史找"历史有、磁盘无"。
-- import 交叉检查：本仓库自有前缀（`com.sun.midp./com.sun.cldc./com.sun.m3g./com.sun.j2me.`）
-  下既无源码也无 class 的内部 import = 0。
-- "classes 里的类是否有对应源码"这个检查**噪音太大**（536 个命中，多数是
-  `phoneme-midp/src` 的 `.jpp` 模板和厂商 API 路径映射不同），不要用它下结论，
-  以第 3 步的从零重编为准。
+v04.97 后的 CLDC 误删恢复记录、恢复文件清单和陈旧 class 排查详见
+`git show 77d23be:PROJECT_MEMORY.md` 中的「v04.97 之后」一节。

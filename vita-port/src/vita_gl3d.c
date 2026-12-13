@@ -1,6 +1,7 @@
 /*
  * vita_gl3d.c - vitaGL offscreen 3D backend (see vita_gl3d.h)
  */
+#include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -96,6 +97,7 @@ static unsigned long long g_t_draw = 0;    /* us inside glDrawArrays       */
 static int  g_t_ndraw = 0;
 static struct {
     unsigned long long readback, diff, copy, report, frame_stats;
+    unsigned long long diff_fmt, diff_io, diff_io_max;
 } g_t_present;
 
 static int gl3d_time_on(void) {
@@ -126,9 +128,36 @@ static unsigned char *g_diff_prev = NULL;
 static int  g_diff_prev_ok = 0;
 static int  g_diff_budget = GL3D_DIFF_SAMPLES;
 static int  g_diff_frames = 0;
-static int  g_diff_bx0 = 85, g_diff_by0 = 170, g_diff_bx1 = 150, g_diff_by1 = 190;
-static int  g_diff_px = 144, g_diff_py = 178;
+/* v04.98: scan the WHOLE gameplay viewport by default.
+ *
+ * The old default was [85,150)x[170,190), chosen from log207's screenshot to
+ * sit on the table edge. log213 then reported 296 samples that never changed
+ * in that box while the user still saw the edge flicker - i.e. the box did not
+ * contain the artefact any more (camera/room moved between builds). A 1300-px
+ * window cannot find something it does not cover, and re-guessing coordinates
+ * every round is exactly the failure mode this probe is meant to end.
+ *
+ * Scanning all 240x180 costs one memcmp per viewport pixel per frame, which is
+ * what the probe already did before it was narrowed. m3gdiffbox= still
+ * overrides it when a specific rectangle is wanted. */
+static int  g_diff_bx0 = 0, g_diff_by0 = 40, g_diff_bx1 = 240, g_diff_by1 = 220;
+static int  g_diff_px = -1, g_diff_py = -1;
 static int  g_diff_cfg_done = 0;
+#define GL3D_DIFF_BATCH_FRAMES 20
+#define GL3D_DIFF_LINE_SIZE 256
+static char g_diff_log[GL3D_DIFF_BATCH_FRAMES * 5 * GL3D_DIFF_LINE_SIZE];
+static int g_diff_log_len;
+static int g_diff_batch = 1;
+static int g_diff_timed;
+#define GL3D_DIFF_DRAW_SLOTS 6
+static struct Gl3dDiffDraws {
+    unsigned count;
+    unsigned long long timestamp;
+    struct {
+        int slot, vertices;
+    } draw[GL3D_DIFF_DRAW_SLOTS];
+} g_diff_draws, g_diff_previous_draws;
+static unsigned g_diff_draw_events;
 
 /* v04.92 TEXTURE CHURN PROBE.
  *
@@ -210,6 +239,13 @@ static void gl3d_diff_read_cfg(void) {
         return;
     }
     buf[n] = '\0';
+
+    for (p = buf; (p = strstr(p, "m3gdiffbatch=")) != NULL; p += 13) {
+        if (p == buf || p[-1] == '\n') {
+            g_diff_batch = p[13] != '0';
+            break;
+        }
+    }
 
     /* off switch */
     for (p = buf; (p = strstr(p, "m3gdiff=")) != NULL; p += 8) {
@@ -885,6 +921,15 @@ void vita_gl3d_set_scissor(int x, int y, int w, int h) {
     glScissor(x, g_h - (y + h), w, h);
 }
 
+static void gl3d_diff_draw(int slot, int vertices) {
+    if (g_diff_budget <= 0 || g_w != 240 || g_h != 320) return;
+    unsigned index = g_diff_draws.count++;
+    if (index < GL3D_DIFF_DRAW_SLOTS) {
+        g_diff_draws.draw[index].slot = slot;
+        g_diff_draws.draw[index].vertices = vertices;
+    }
+}
+
 void vita_gl3d_draw_uv(const float *pos3, const float *uv2,
                        const uint8_t *rgba, int nverts) {
     int tex = g_tex_bound && uv2 != NULL;
@@ -953,6 +998,7 @@ void vita_gl3d_draw_uv(const float *pos3, const float *uv2,
     }
     {
         /* v04.73: time the submit itself (see the note at g_t_draw). */
+        gl3d_diff_draw(tex ? g_tex_bound : 0, nverts);
         unsigned long long td0 = gl3d_time_on() ? sceKernelGetProcessTimeWide() : 0;
         glDrawArrays(GL_TRIANGLES, 0, nverts);
         if (gl3d_time_on()) {
@@ -968,38 +1014,122 @@ void vita_gl3d_draw_uv(const float *pos3, const float *uv2,
     glDisableClientState(GL_VERTEX_ARRAY);
 }
 
+static uint32_t *g_diff_dst_prev;
+
+static void gl3d_diff_flush(void) {
+    if (g_diff_log_len == 0) return;
+    crumb_write_raw(g_diff_log, g_diff_log_len);
+    g_diff_log_len = 0;
+}
+
+static void gl3d_diff_release_samples(void) {
+    free(g_diff_prev);
+    g_diff_prev = NULL;
+    g_diff_prev_ok = 0;
+    free(g_diff_dst_prev);
+    g_diff_dst_prev = NULL;
+}
+
+void vita_gl3d_diff_finish(void) {
+    gl3d_diff_flush();
+    gl3d_diff_release_samples();
+    memset(&g_diff_draws, 0, sizeof(g_diff_draws));
+    g_diff_previous_draws.timestamp = 0;
+}
+
+static void gl3d_diff_flush_timed(void) {
+    if (g_diff_log_len == 0) return;
+    unsigned long long start = g_diff_timed ? sceKernelGetProcessTimeWide() : 0;
+    gl3d_diff_flush();
+    if (g_diff_timed) g_t_present.diff_io += sceKernelGetProcessTimeWide() - start;
+}
+
+static void gl3d_diff_log(const char *fmt, ...)
+    __attribute__((format(printf, 1, 2)));
+
+static void gl3d_diff_log(const char *fmt, ...) {
+    unsigned long long start = g_diff_timed ? sceKernelGetProcessTimeWide() : 0;
+    char *line = g_diff_log + g_diff_log_len;
+    va_list args;
+    va_start(args, fmt);
+    int length = vsnprintf(line, GL3D_DIFF_LINE_SIZE, fmt, args);
+    va_end(args);
+    if (length >= 0) {
+        if (length > GL3D_DIFF_LINE_SIZE - 3) length = GL3D_DIFF_LINE_SIZE - 3;
+        line[length++] = '\r';
+        line[length++] = '\n';
+        g_diff_log_len += length;
+    }
+    if (g_diff_timed) g_t_present.diff_fmt += sceKernelGetProcessTimeWide() - start;
+    if (!g_diff_batch) gl3d_diff_flush_timed();
+}
+
+static void gl3d_diff_draw_summary(const struct Gl3dDiffDraws *draws, const char *phase) {
+    gl3d_diff_log("gl3d diff draws #%d %s us=%llu count=%u slot:nv="
+                  "%d:%d,%d:%d,%d:%d,%d:%d,%d:%d,%d:%d",
+                  g_diff_frames, phase, draws->timestamp, draws->count,
+                  draws->draw[0].slot, draws->draw[0].vertices,
+                  draws->draw[1].slot, draws->draw[1].vertices,
+                  draws->draw[2].slot, draws->draw[2].vertices,
+                  draws->draw[3].slot, draws->draw[3].vertices,
+                  draws->draw[4].slot, draws->draw[4].vertices,
+                  draws->draw[5].slot, draws->draw[5].vertices);
+}
+
 static unsigned gl3d_diff_rgba(const unsigned char *pixel) {
     return ((unsigned)pixel[0] << 24) | ((unsigned)pixel[1] << 16)
          | ((unsigned)pixel[2] << 8) | pixel[3];
 }
 
-static void gl3d_diff_sample(unsigned long long timestamp) {
+static int gl3d_diff_sample(unsigned long long timestamp) {
     int left, top, right, bottom, changed = 0;
     int worst_delta = 0, worst_x = -1, worst_y = -1;
     unsigned before = 0, after = 0, sample = 0;
     size_t pixels;
     unsigned char *previous;
+    /* v04.98: WHERE the changes are, not just how many.
+     *
+     * The narrow 1300-px box at [85,150)x[170,190) stayed perfectly still for
+     * 296 samples in log213 while the user still saw the edge flicker. A fixed
+     * box can only prove "this rectangle is stable" - it cannot find a moving
+     * artefact somewhere else, and guessing new coordinates each round is the
+     * loop this probe exists to break.
+     *
+     * So also record the extremes of the changed set: the topmost/bottommost
+     * row and leftmost/rightmost column, plus how many changes fell on the
+     * single worst row. A flickering horizontal edge shows up as one row with
+     * a large count and tight min/max; a moving object spreads out. */
+    int row_min = -1, row_max = -1, col_min = -1, col_max = -1;
+    int hit_row = -1, hit_row_n = 0;
+    int row_hist[320];
+    int hh;
 
     if (g_diff_budget <= 0 || g_w != 240 || g_h != 320 || !g_vp_seen
         || g_vp_x != 0 || g_vp_y != 40 || g_vp_w != 240 || g_vp_h != 180) {
         g_diff_prev_ok = 0;
-        return;
+        return 0;
     }
     if (!g_diff_cfg_done) {
         gl3d_diff_read_cfg();
     }
     if (g_diff_budget <= 0) {
-        return;
+        return 0;
     }
 
-    left = g_diff_bx0 > 0 ? g_diff_bx0 : 0;
-    top = g_diff_by0 > g_vp_y ? g_diff_by0 : g_vp_y;
-    right = g_diff_bx1 < g_w ? g_diff_bx1 : g_w;
-    bottom = g_diff_by1 < g_vp_y + g_vp_h ? g_diff_by1 : g_vp_y + g_vp_h;
+    /* v04.98: the box defaults to the whole viewport, so the clamp is now
+     * "intersect with the viewport" rather than "0 means unset". */
+    left = g_diff_bx0;
+    top = g_diff_by0;
+    right = g_diff_bx1;
+    bottom = g_diff_by1;
+    if (left < 0) left = 0;
+    if (right > g_w) right = g_w;
+    if (top < g_vp_y) top = g_vp_y;
+    if (bottom > g_vp_y + g_vp_h) bottom = g_vp_y + g_vp_h;
     if (left >= right || top >= bottom) {
         crumb_printf("gl3d diff: empty box in gameplay viewport");
         g_diff_budget = 0;
-        return;
+        return 0;
     }
     pixels = (size_t)(right - left) * (bottom - top);
     if (g_diff_prev == NULL) {
@@ -1007,13 +1137,16 @@ static void gl3d_diff_sample(unsigned long long timestamp) {
         if (g_diff_prev == NULL) {
             crumb_printf("gl3d diff: shadow box malloc failed");
             g_diff_budget = 0;
-            return;
+            return 0;
         }
-        crumb_printf("gl3d diff: vp=0,40 240x180 box=%d,%d..%d,%d budget=%d",
-                     left, top, right, bottom, g_diff_budget);
+        crumb_printf("gl3d diff: vp=0,40 240x180 box=%d,%d..%d,%d budget=%d batch=%d",
+                 left, top, right, bottom, g_diff_budget, g_diff_batch);
     }
 
     previous = g_diff_prev;
+    for (hh = 0; hh < g_h; hh++) {
+        row_hist[hh] = 0;
+    }
     for (int row = top; row < bottom; row++) {
         const unsigned char *pixel = g_rb + ((size_t)(g_h - 1 - row) * g_w + left) * 4;
         for (int col = left; col < right; col++, pixel += 4, previous += 4) {
@@ -1023,6 +1156,14 @@ static void gl3d_diff_sample(unsigned long long timestamp) {
                 for (int channel = 0; channel < 4; channel++) {
                     int component = abs((int)pixel[channel] - previous[channel]);
                     if (component > delta) delta = component;
+                }
+                /* v04.98: extent of the changed set. */
+                if (row_min < 0 || row < row_min) row_min = row;
+                if (row > row_max) row_max = row;
+                if (col_min < 0 || col < col_min) col_min = col;
+                if (col > col_max) col_max = col;
+                if (row >= 0 && row < g_h) {
+                    row_hist[row]++;
                 }
                 if (delta > worst_delta) {
                     worst_delta = delta;
@@ -1035,23 +1176,118 @@ static void gl3d_diff_sample(unsigned long long timestamp) {
             memcpy(previous, pixel, 4);
         }
     }
+    /* The row that carries the most changes: a horizontal edge flicker puts a
+     * large count on one or two rows. */
+    for (hh = 0; hh < g_h; hh++) {
+        if (row_hist[hh] > hit_row_n) {
+            hit_row_n = row_hist[hh];
+            hit_row = hh;
+        }
+    }
 
     int sample_valid = g_diff_px >= 0 && g_diff_px < g_w
                     && g_diff_py >= g_vp_y && g_diff_py < g_vp_y + g_vp_h;
     if (sample_valid) {
         sample = gl3d_diff_rgba(g_rb + ((size_t)(g_h - 1 - g_diff_py) * g_w + g_diff_px) * 4);
     }
-    crumb_printf("gl3d diff#%d us=%llu prev=%d changed=%d/%u px=%d,%d valid=%d rgba=%08x "
+    gl3d_diff_log("gl3d diff#%d us=%llu prev=%d changed=%d/%u px=%d,%d valid=%d rgba=%08x "
                  "worst=%d,%d delta=%d %08x->%08x",
                  ++g_diff_frames, timestamp, g_diff_prev_ok, changed, (unsigned)pixels,
                  g_diff_px, g_diff_py, sample_valid, sample,
                  worst_x, worst_y, worst_delta, before, after);
-    g_diff_prev_ok = 1;
-    if (--g_diff_budget == 0) {
-        free(g_diff_prev);
-        g_diff_prev = NULL;
-        crumb_printf("gl3d diff: sampling complete");
+    /* v04.98: second line, only when something moved - the geometry of the
+     * change. `rows=`/`cols=` are inclusive extents, `hotrow=` is the row with
+     * the most changes and how many it holds. One row holding most of them
+     * means a horizontal edge; a rectangle covering the box means a repaint. */
+    if (changed > 0) {
+        gl3d_diff_log("gl3d diff#%d rows=%d..%d cols=%d..%d hotrow=%d n=%d",
+                     g_diff_frames, row_min, row_max, col_min, col_max,
+                     hit_row, hit_row_n);
     }
+    g_diff_prev_ok = 1;
+    --g_diff_budget;
+    return changed;
+}
+
+/* v04.98: dst-side twin of gl3d_diff_sample().
+ *
+ * Same box, same clock, but reads what Java is about to receive instead of the
+ * GL readback. Kept separate so the two can be compared line by line:
+ *   readback changes, dst does not -> the copy is dropping it (impossible here,
+ *                                     it is a plain memcpy, so this means the
+ *                                     change was outside the copied surface)
+ *   readback stable, dst changes   -> the copy itself is the culprit
+ *   both stable                    -> the flicker is after present()
+ */
+static int gl3d_dst_sample(const uint32_t *dst, int dst_stride, int x, int y,
+                            unsigned long long timestamp, int sampled) {
+    static int prev_ok = 0;
+    static int frames = 0;
+    int left, top, right, bottom, changed = 0, row, col;
+    int row_min = -1, row_max = -1, col_min = -1, col_max = -1, worst = 0;
+    int wxp = -1, wyp = -1;
+    unsigned bfore = 0, aftr = 0, pixels;
+
+    if (!sampled) {
+        prev_ok = 0;
+        return 0;
+    }
+    left = g_diff_bx0;
+    top = g_diff_by0;
+    right = g_diff_bx1;
+    bottom = g_diff_by1;
+    if (left < 0) left = 0;
+    if (right > g_w) right = g_w;
+    if (top < g_vp_y) top = g_vp_y;
+    if (bottom > g_vp_y + g_vp_h) bottom = g_vp_y + g_vp_h;
+    if (left >= right || top >= bottom) {
+        return 0;
+    }
+    pixels = (unsigned)(right - left) * (unsigned)(bottom - top);
+    if (g_diff_dst_prev == NULL) {
+        g_diff_dst_prev = malloc((size_t)pixels * sizeof(*g_diff_dst_prev));
+        if (g_diff_dst_prev == NULL) {
+            return 0;
+        }
+        prev_ok = 0;
+    }
+    for (row = top; row < bottom; row++) {
+        const uint32_t *src = dst + (size_t)(y + row) * dst_stride + x + left;
+        uint32_t *pv = g_diff_dst_prev + (size_t)(row - top) * (right - left);
+        for (col = 0; col < right - left; col++) {
+            uint32_t v = src[col];
+            if (prev_ok && v != pv[col]) {
+                int dr = abs((int)((v >> 16) & 0xFF) - (int)((pv[col] >> 16) & 0xFF));
+                int dg = abs((int)((v >> 8) & 0xFF) - (int)((pv[col] >> 8) & 0xFF));
+                int db = abs((int)(v & 0xFF) - (int)(pv[col] & 0xFF));
+                int d = dr > dg ? dr : dg;
+                if (db > d) d = db;
+                if (d > 8) {
+                    changed++;
+                    if (row_min < 0 || row < row_min) row_min = row;
+                    if (row > row_max) row_max = row;
+                    if (left + col < col_min || col_min < 0) col_min = left + col;
+                    if (left + col > col_max) col_max = left + col;
+                    if (d > worst) {
+                        worst = d; wxp = left + col; wyp = row;
+                        bfore = pv[col]; aftr = v;
+                    }
+                }
+            }
+            pv[col] = v;
+        }
+    }
+    frames++;
+    if (changed > 0) {
+        gl3d_diff_log("gl3d dst#%d us=%llu changed=%d/%u rows=%d..%d cols=%d..%d "
+                     "worst=%d,%d d=%d %08x->%08x",
+                     frames, timestamp, changed, pixels, row_min, row_max,
+                     col_min, col_max, wxp, wyp, worst, bfore, aftr);
+    } else if (frames <= 24 || frames % 20 == 0) {
+        gl3d_diff_log("gl3d dst#%d us=%llu changed=0/%u", frames, timestamp, pixels);
+    }
+    prev_ok = 1;
+    return changed;
 }
 
 unsigned vita_gl3d_present(uint32_t *dst, int dst_stride, int x, int y, int *timed) {
@@ -1085,7 +1321,11 @@ unsigned vita_gl3d_present(uint32_t *dst, int dst_stride, int x, int y, int *tim
      * clear() may wipe the whole surface again (see vita_gl3d_clear). */
     g_frame_cleared = 0;
     t1 = sceKernelGetProcessTimeWide();
-    gl3d_diff_sample(t1);
+    int previous_diff_frames = g_diff_frames;
+    g_diff_timed = *timed;
+    unsigned long long previous_diff_io = g_t_present.diff_io;
+    int readback_changed = gl3d_diff_sample(t1);
+    int sampled = g_diff_frames != previous_diff_frames;
     if (*timed) {
         copy_start = sceKernelGetProcessTimeWide();
         g_t_present.readback += t1 - t0;
@@ -1117,6 +1357,33 @@ unsigned vita_gl3d_present(uint32_t *dst, int dst_stride, int x, int y, int *tim
                    g_rb + (size_t)(g_h - 1 - row) * g_w * 4, (size_t)g_w * 4);
         }
     }
+    /* v04.98: compare the FINAL dst pixels as well as the GL readback.
+     *
+     * The readback probe above proves what the GPU produced. It cannot see a
+     * difference introduced by the row copy, and it says nothing about what
+     * Java actually received. If the two disagree - readback stable, dst
+     * changing, or vice versa - the loss is in this function; if both are
+     * stable while the panel flickers, the loss is after present()
+     * (drawRGB, the CDRAM double buffer, or the 2D layer). */
+    unsigned long long dst_start = *timed ? sceKernelGetProcessTimeWide() : 0;
+    int dst_changed = gl3d_dst_sample(dst, dst_stride, x, y, t1, sampled);
+    if (sampled && (readback_changed || dst_changed) && g_diff_draw_events < 8
+        && g_diff_previous_draws.timestamp != 0) {
+        g_diff_draw_events++;
+        g_diff_draws.timestamp = t1;
+        gl3d_diff_draw_summary(&g_diff_previous_draws, "prev");
+        gl3d_diff_draw_summary(&g_diff_draws, "curr");
+    }
+    g_diff_draws.timestamp = sampled ? t1 : 0;
+    g_diff_previous_draws = g_diff_draws;
+    memset(&g_diff_draws, 0, sizeof(g_diff_draws));
+    if (sampled && (g_diff_frames % GL3D_DIFF_BATCH_FRAMES == 0 || g_diff_budget == 0)) {
+        gl3d_diff_flush_timed();
+        if (g_diff_budget == 0) {
+            gl3d_diff_release_samples();
+            crumb_printf("gl3d diff: sampling complete");
+        }
+    }
     /* v04.73: one report per present() is a natural window boundary - a title
      * calls present once per frame, and the Java side's "ptime" uses the same
      * frame count, so the two lines can be read side by side.
@@ -1131,7 +1398,10 @@ unsigned vita_gl3d_present(uint32_t *dst, int dst_stride, int x, int y, int *tim
      * of the session. */
     if (*timed) {
         unsigned long long report_start = sceKernelGetProcessTimeWide();
-        g_t_present.copy += report_start - copy_start;
+        g_t_present.copy += dst_start - copy_start;
+        g_t_present.diff += report_start - dst_start;
+        unsigned long long diff_io = g_t_present.diff_io - previous_diff_io;
+        if (diff_io > g_t_present.diff_io_max) g_t_present.diff_io_max = diff_io;
         g_t_frames++;
         if (g_t_frames % 20 == 0) {
             unsigned long long ud = (g_t_ndraw > 0) ? (g_t_draw / (unsigned)g_t_ndraw) : 0;
@@ -1184,6 +1454,10 @@ void vita_gl3d_present_finish(unsigned long long frame_stats_us) {
                  "readback=%llu diff=%llu copy=%llu gl_report=%llu frame_stats=%llu",
                  g_t_frames, g_t_present.readback, g_t_present.diff,
                  g_t_present.copy, g_t_present.report, g_t_present.frame_stats);
+    crumb_printf("gl3d diff split frames=%d samples=20 mode=%s us_sum: scan=%llu fmt=%llu io=%llu io_max_us=%llu",
+                 g_t_frames, g_diff_batch ? "batch" : "sync",
+                 g_t_present.diff - g_t_present.diff_fmt - g_t_present.diff_io,
+                 g_t_present.diff_fmt, g_t_present.diff_io, g_t_present.diff_io_max);
     memset(&g_t_present, 0, sizeof(g_t_present));
 }
 
@@ -1257,6 +1531,7 @@ void vita_gl3d_draw(const float *pos3, const uint8_t *rgba, int nverts) {
     glEnableClientState(GL_COLOR_ARRAY);
     glVertexPointer(3, GL_FLOAT, 0, pos3);
     glColorPointer(4, GL_UNSIGNED_BYTE, 0, rgba);
+    gl3d_diff_draw(0, nverts);
     glDrawArrays(GL_TRIANGLES, 0, nverts);
     glDisableClientState(GL_COLOR_ARRAY);
     glDisableClientState(GL_VERTEX_ARRAY);

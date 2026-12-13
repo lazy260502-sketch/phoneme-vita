@@ -33,6 +33,7 @@ void vita_gl3d_begin(void);
  * top-down, placed at (x, y). Returns the readback time in microseconds. */
 unsigned vita_gl3d_present(uint32_t *dst, int dst_stride, int x, int y, int *timed);
 void vita_gl3d_present_finish(unsigned long long frame_stats_us);
+void vita_gl3d_diff_finish(void);
 
 /* Backend contract shared with vita_sw3d.h (see vita_3d.c). rgba is
  * A8B8G8R8; m is a column-major clip-space MVP. */

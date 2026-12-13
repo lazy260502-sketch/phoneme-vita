@@ -35,7 +35,7 @@ set(VITA_TITLEID  "J2ME00001")
 # last-set-wins). Those essays are preserved in PROJECT_MEMORY.md, findable
 # by version number; keeping them here buried the real configuration.
 # Keep this as the LAST set(VITA_VERSION) in the file.
-set(VITA_VERSION  "04.97")
+set(VITA_VERSION  "04.99")
 
 
 find_program(Java_JAR_EXECUTABLE

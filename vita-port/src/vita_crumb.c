@@ -104,7 +104,7 @@ void crumb_append(const char *path, const char *s, int len) {
     CRUMB_UNGATE();
 }
 
-static void crumb_write_raw(const char *s, int len) {
+void crumb_write_raw(const char *s, int len) {
     crumb_append(CRUMB_PATH, s, len);
 }
 

@@ -26,6 +26,7 @@ void crumb_printf(const char *fmt, ...)
 /* Generic append channel: per-path cached handle, sceIo only. Used by
  * the VM output hooks (JVMSPI_PrintRaw / pcsl_print_chars). */
 void crumb_append(const char *path, const char *s, int len);
+void crumb_write_raw(const char *s, int len);
 
 /* Close the log handle so every byte written so far is on disk. */
 void crumb_flush(void);

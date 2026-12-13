@@ -61,6 +61,7 @@ extern int runMidlet(int argc, char **argv);
 #include "vita_version.h"
 #include "vita_crumb.h"
 #include "vita_3d.h"
+#include "vita_gl3d.h"
 #include "vita_perf.h" /* v02.97: 444 MHz clock bump + frame timing (P1-3) */
 #include "vita_jitmem.h" /* v03.71: executable-memory probe for the JIT */
 #include "vita_splash.h" /* v02.99: startup loading screen (P1-2) */
@@ -1805,6 +1806,7 @@ int main(int argc, char *argv[]) {
                              vita_jit_policy);
                 vita_timing_markf("runMidlet_enter");
                 status = runMidlet(run_argc, run_argv);
+                vita_gl3d_diff_finish();
                 vita_timing_markf("runMidlet_exit status=%d", status);
                 vita_perf_3d_finish();
                 {
